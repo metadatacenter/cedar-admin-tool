@@ -21,11 +21,14 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Two tasks ask the resource server to rebuild or empty the search index, as the administrator. The
- * request either starts the work, and the task succeeds, or the server refuses it, and the task fails, so that a
- * script or system-reset that runs it stops there. Here the resource server's address points at a local stand-in.
+ * Two tasks ask the resource server to rebuild or empty the search index, as the administrator. The server runs
+ * either as a background job: it answers 202 when it has queued the job, and 409 when another job holds the index.
+ * The task succeeds only when the job was queued, and otherwise fails, so that a script or system-reset that runs it
+ * stops there. Here the resource server's address points at a local stand-in.
  */
 @Tag("integration")
 @ExtendWith(FreshStores.class)
@@ -61,10 +64,14 @@ class IndexTasksTest {
   }
 
   @Test
-  void eachTaskSucceedsWhenTheServerStartsTheWork() throws Exception {
+  void eachTaskSucceedsWhenTheServerQueuesTheJob() throws Exception {
     for (Case c : CASES) {
-      resourceServer.answer("POST", c.path(), 200, "{}");
-      assertEquals(0, run(c), c.key());
+      resourceServer.answer("POST", c.path(), 202, "{\"jobId\": \"j-1\"}", Map.of("Location", "/jobs/j-1"));
+      Console.Run<Integer> run = run(c);
+      assertEquals(0, run.result(), c.key() + ": " + run.printed());
+      assertTrue(run.printed().contains("queued"), c.key() + ": " + run.printed());
+      assertTrue(run.printed().contains(resourceServer.url() + "/jobs/j-1"), c.key() + ": " + run.printed());
+      assertFalse(run.printed().contains("not completed"), c.key() + ": " + run.printed());
 
       StubHttpServer.Request request = resourceServer.requests("POST", c.path()).get(0);
       assertEquals("apiKey " + cedarConfig.getAdminUserConfig().getApiKey(), request.authorization(), c.key());
@@ -77,14 +84,33 @@ class IndexTasksTest {
   }
 
   @Test
-  void eachTaskFailsWhenTheServerRefuses() throws Exception {
+  void eachTaskFailsAndNamesTheRunningJobWhenTheIndexIsBusy() throws Exception {
     for (Case c : CASES) {
-      resourceServer.answer("POST", c.path(), 503, "{}");
-      assertEquals(-1, run(c), c.key());
+      resourceServer.answer("POST", c.path(), 409,
+          "{\"message\": \"A regenerate-search-index job started at 2026-12-09T04:28:17Z is still running\"}",
+          Map.of("Location", "/jobs/j-0"));
+      Console.Run<Integer> run = run(c);
+      assertEquals(-1, run.result(), c.key());
+      assertTrue(run.printed().contains("already running"), c.key() + ": " + run.printed());
+      assertTrue(run.printed().contains(resourceServer.url() + "/jobs/j-0"), c.key() + ": " + run.printed());
+      assertTrue(run.printed().contains("started at 2026-12-09T04:28:17Z"), c.key() + ": " + run.printed());
     }
   }
 
-  private static int run(Case c) throws Exception {
+  @Test
+  void eachTaskFailsWhenTheServerRefuses() throws Exception {
+    // 200 is not how the server answers a queued job, so it is not taken to mean the job will run.
+    for (int status : new int[]{200, 503}) {
+      for (Case c : CASES) {
+        resourceServer.answer("POST", c.path(), status, "{}");
+        Console.Run<Integer> run = run(c);
+        assertEquals(-1, run.result(), c.key() + " " + status);
+        assertTrue(run.printed().contains("HTTP status code: " + status), c.key() + ": " + run.printed());
+      }
+    }
+  }
+
+  private static Console.Run<Integer> run(Case c) throws Exception {
     return Console.run(() -> {
       AbstractCedarAdminTaskWithAdminUser task = c.task().get();
       task.setArguments(new String[]{c.key()});
@@ -92,6 +118,6 @@ class IndexTasksTest {
       task.setOutput(new AdminOutput());
       task.init();
       return task.execute();
-    }).result();
+    });
   }
 }

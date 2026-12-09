@@ -10,6 +10,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Function;
 
@@ -23,7 +24,10 @@ public final class StubHttpServer implements AutoCloseable {
   public record Request(String method, String path, String query, String authorization, String body) {
   }
 
-  public record Reply(int status, String body) {
+  public record Reply(int status, String body, Map<String, String> headers) {
+    public Reply(int status, String body) {
+      this(status, body, Map.of());
+    }
   }
 
   private record Route(String method, String pathPrefix, Function<Request, Reply> reply) {
@@ -53,6 +57,10 @@ public final class StubHttpServer implements AutoCloseable {
 
   public StubHttpServer answer(String method, String pathPrefix, int status, String body) {
     return answer(method, pathPrefix, request -> new Reply(status, body));
+  }
+
+  public StubHttpServer answer(String method, String pathPrefix, int status, String body, Map<String, String> headers) {
+    return answer(method, pathPrefix, request -> new Reply(status, body, headers));
   }
 
   public StubHttpServer answer(String method, String pathPrefix, Function<Request, Reply> reply) {
@@ -97,6 +105,7 @@ public final class StubHttpServer implements AutoCloseable {
     }
     byte[] body = reply.body() == null ? new byte[0] : reply.body().getBytes(StandardCharsets.UTF_8);
     exchange.getResponseHeaders().set("Content-Type", "application/json");
+    reply.headers().forEach((name, value) -> exchange.getResponseHeaders().set(name, value));
     exchange.sendResponseHeaders(reply.status(), reply.status() == 204 || body.length == 0 ? -1 : body.length);
     try (OutputStream out = exchange.getResponseBody()) {
       out.write(body);
