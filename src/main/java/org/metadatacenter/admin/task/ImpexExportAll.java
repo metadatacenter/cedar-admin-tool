@@ -21,7 +21,6 @@ import org.metadatacenter.server.FolderServiceSession;
 import org.metadatacenter.server.GraphServiceSession;
 import org.metadatacenter.server.GroupServiceSession;
 import org.metadatacenter.server.UserServiceSession;
-import org.metadatacenter.server.jsonld.LinkedDataUtil;
 import org.metadatacenter.server.security.model.user.CedarUser;
 import org.metadatacenter.server.security.model.user.ResourcePublicationStatusFilter;
 import org.metadatacenter.server.security.model.user.ResourceVersionFilter;
@@ -62,7 +61,6 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
   private static TemplateService<String, JsonNode> templateService;
   private static TemplateInstanceService<String, JsonNode> templateInstanceService;
   private static UserService userService;
-  private LinkedDataUtil linkedDataUtil;
   private int artifactsWithoutDocument;
 
 
