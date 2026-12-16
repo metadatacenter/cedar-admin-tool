@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * artifactServer-wipeAll deletes every document from the artifact store's four collections, after the operator types
+ * artifactServer-wipeAll deletes every document from the artifact store's five collections, after the operator types
  * the confirmation. Anything else the operator types leaves the store as it was.
  */
 @Tag("integration")
@@ -34,7 +34,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ArtifactServerWipeAllTest {
 
   private static final List<CedarResourceType> TYPES = List.of(CedarResourceType.FIELD, CedarResourceType.ELEMENT,
-      CedarResourceType.TEMPLATE, CedarResourceType.INSTANCE);
+      CedarResourceType.TEMPLATE, CedarResourceType.INSTANCE, CedarResourceType.VALUE_CONSTRAINT);
 
   private static CedarConfig cedarConfig;
   private static MongoClient client;

@@ -30,6 +30,7 @@ import org.metadatacenter.server.service.mongodb.TemplateElementServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateFieldServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateInstanceServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateServiceMongoDB;
+import org.metadatacenter.server.service.mongodb.ValueConstraintServiceMongoDB;
 import org.metadatacenter.util.json.JsonMapper;
 
 import java.io.File;
@@ -51,7 +52,8 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
   public static final String DEFAULT_SORT = "name";
 
   private static final Set<CedarResourceType> IMPORTED_TYPES = EnumSet.of(CedarResourceType.FOLDER,
-      CedarResourceType.FIELD, CedarResourceType.ELEMENT, CedarResourceType.TEMPLATE, CedarResourceType.INSTANCE);
+      CedarResourceType.FIELD, CedarResourceType.ELEMENT, CedarResourceType.TEMPLATE, CedarResourceType.INSTANCE,
+      CedarResourceType.VALUE_CONSTRAINT);
 
   private GraphServiceSession neo4jGraphSession;
   private ObjectMapper prettyMapper;
@@ -61,6 +63,7 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
   private static TemplateElementService<String, JsonNode> templateElementService;
   private static TemplateService<String, JsonNode> templateService;
   private static TemplateInstanceService<String, JsonNode> templateInstanceService;
+  private static ValueConstraintService<String, JsonNode> valueConstraintService;
 
 
   /** The archives whose document the import could not write; any fails the import. */
@@ -124,6 +127,7 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
     resourceTypeList.add(CedarResourceType.ELEMENT);
     resourceTypeList.add(CedarResourceType.TEMPLATE);
     resourceTypeList.add(CedarResourceType.INSTANCE);
+    resourceTypeList.add(CedarResourceType.VALUE_CONSTRAINT);
 
     sortList = new ArrayList<>();
     sortList.add(DEFAULT_SORT);
@@ -151,6 +155,11 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
         mongoClientForDocuments,
         artifactServerConfig.getDatabaseName(),
         artifactServerConfig.getMongoCollectionName(CedarResourceType.INSTANCE));
+
+    valueConstraintService = new ValueConstraintServiceMongoDB(
+        mongoClientForDocuments,
+        artifactServerConfig.getDatabaseName(),
+        artifactServerConfig.getMongoCollectionName(CedarResourceType.VALUE_CONSTRAINT));
 
     linkedDataUtil = cedarConfig.getLinkedDataUtil();
     documentsNotWritten = new ArrayList<>();
@@ -210,11 +219,13 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
     String templateElementsCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.ELEMENT.getValue());
     String templateInstancesCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.INSTANCE.getValue());
     String templatesCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.TEMPLATE.getValue());
+    String valueConstraintsCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.VALUE_CONSTRAINT.getValue());
 
     emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, templateFieldsCollectionName);
     emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, templateElementsCollectionName);
     emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, templateInstancesCollectionName);
     emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, templatesCollectionName);
+    emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, valueConstraintsCollectionName);
   }
 
   protected void emptyCollection(MongoClient client, String databaseName, String collectionName) {
@@ -272,7 +283,7 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
       CedarResourceType type = node == null ? null :
           CedarResourceType.forValue(node.path(NodeProperty.Label.RESOURCE_TYPE).asText());
       if (type == null || !IMPORTED_TYPES.contains(type)) {
-        return "it holds no graph node of a folder, field, element, template or instance";
+        return "it holds no graph node of a folder, field, element, template, instance or value-constraint";
       }
       if (type != CedarResourceType.FOLDER && !(archivedPart(zip, ImportExportConstants.CONTENT_SUFFIX) instanceof ObjectNode)) {
         return "it holds no document for its " + type.getValue();
@@ -378,6 +389,8 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
         templateService.createTemplate(content);
       } else if (type == CedarResourceType.INSTANCE) {
         templateInstanceService.createTemplateInstance(content);
+      } else if (type == CedarResourceType.VALUE_CONSTRAINT) {
+        valueConstraintService.createValueConstraintWithRevision(content);
       } else {
         out.error("Unknown artifact type " + type + " in " + p);
         documentsNotWritten.add(p.toString());

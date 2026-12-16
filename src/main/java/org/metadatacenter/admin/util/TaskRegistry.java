@@ -33,6 +33,7 @@ public class TaskRegistry {
 
   public static final String USER_PROFILE_LIST_ALL = "userProfile-listAll";
 
+  public static final String UPGRADE_VALUE_CONSTRAINT_PERMISSIONS = "userProfile-upgradeValueConstraintPermissions";
   public static final String USER_PROFILE_UPDATE_ALL_UPDATE_PERMISSIONS = "userProfile-updateAll-updatePermissions";
 
   public static final String USER_PROFILE_RESET_UI_PREFERENCES = "userProfile-reset-UIPreferences";
@@ -67,6 +68,7 @@ public class TaskRegistry {
 
     taskMap.put(USER_PROFILE_GET_ADMIN, UserProfileGetAdmin.class);
     taskMap.put(USER_PROFILE_LIST_ALL, UserProfileListAll.class);
+    taskMap.put(UPGRADE_VALUE_CONSTRAINT_PERMISSIONS, UpgradeValueConstraintPermissions.class);
     taskMap.put(USER_PROFILE_UPDATE_ALL_UPDATE_PERMISSIONS, UserProfileUpdateAllUpdatePermissions.class);
     taskMap.put(USER_PROFILE_RESET_UI_PREFERENCES, UserProfileResetUIPreferences.class);
 

@@ -18,6 +18,7 @@ import org.metadatacenter.id.CedarFolderId;
 import org.metadatacenter.id.CedarTemplateId;
 import org.metadatacenter.id.CedarUntypedArtifactId;
 import org.metadatacenter.id.CedarUntypedSchemaArtifactId;
+import org.metadatacenter.id.CedarValueConstraintId;
 import org.metadatacenter.model.CedarResourceType;
 import org.metadatacenter.model.SystemComponent;
 import org.metadatacenter.model.folderserver.basic.FolderServerArtifact;
@@ -27,6 +28,7 @@ import org.metadatacenter.model.folderserver.basic.FolderServerFolder;
 import org.metadatacenter.model.folderserver.basic.FolderServerInstance;
 import org.metadatacenter.model.folderserver.basic.FolderServerSchemaArtifact;
 import org.metadatacenter.model.folderserver.basic.FolderServerTemplate;
+import org.metadatacenter.model.folderserver.basic.FolderServerValueConstraint;
 import org.metadatacenter.rest.context.CedarRequestContext;
 import org.metadatacenter.rest.context.CedarRequestContextFactory;
 import org.metadatacenter.server.FolderServiceSession;
@@ -34,6 +36,7 @@ import org.metadatacenter.server.service.mongodb.TemplateElementServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateFieldServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateInstanceServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateServiceMongoDB;
+import org.metadatacenter.server.service.mongodb.ValueConstraintServiceMongoDB;
 import org.metadatacenter.util.json.JsonMapper;
 import org.metadatacenter.util.test.TestAuthUtil;
 import org.metadatacenter.server.neo4j.Neo4jConfig;
@@ -81,6 +84,7 @@ class ImpexRoundTripTest {
   private static TemplateFieldServiceMongoDB fields;
   private static TemplateElementServiceMongoDB elements;
   private static TemplateInstanceServiceMongoDB instances;
+  private static ValueConstraintServiceMongoDB valueConstraints;
 
   @BeforeAll
   static void startTheStores() throws Exception {
@@ -98,6 +102,8 @@ class ImpexRoundTripTest {
         store.getMongoCollectionName(CedarResourceType.ELEMENT));
     instances = new TemplateInstanceServiceMongoDB(client, store.getDatabaseName(),
         store.getMongoCollectionName(CedarResourceType.INSTANCE));
+    valueConstraints = new ValueConstraintServiceMongoDB(client, store.getDatabaseName(),
+        store.getMongoCollectionName(CedarResourceType.VALUE_CONSTRAINT));
   }
 
   @Test
@@ -121,11 +127,15 @@ class ImpexRoundTripTest {
     template.setDerivedFrom(CedarUntypedArtifactId.build(earlierId));
     String templateId = artifact(folders, folderId, template, CedarResourceType.TEMPLATE, "Round Trip Template");
     String instanceId = instance(folders, folderId, templateId, "Round Trip Instance");
+    String valueConstraintId = artifact(folders, folderId, new FolderServerValueConstraint(),
+        CedarResourceType.VALUE_CONSTRAINT, "Round Trip Value Constraint");
     fields.createTemplateField(document(fieldId, "Round Trip Field"));
     elements.createTemplateElement(document(elementId, "Round Trip Element"));
     templates.createTemplate(document(earlierId, "Round Trip Template, Earlier"));
     templates.createTemplate(document(templateId, "Round Trip Template"));
     instances.createTemplateInstance(document(instanceId, "Round Trip Instance"));
+    valueConstraints.createValueConstraintWithRevision(
+        valueConstraintDocument(valueConstraintId, "Round Trip Value Constraint"));
     CedarDataServices.getInstance().getGroupServiceSession(user1).createGroup("Round Trippers", "A group to keep");
 
     Path exportDir = Path.of(cedarConfig.getImportExportConfig().getExportDir());
@@ -134,7 +144,8 @@ class ImpexRoundTripTest {
     export();
     FileUtils.moveDirectory(exportDir.toFile(), importDir.toFile());
     Map<String, CedarResourceType> exported = Map.of(fieldId, CedarResourceType.FIELD, elementId,
-        CedarResourceType.ELEMENT, templateId, CedarResourceType.TEMPLATE, instanceId, CedarResourceType.INSTANCE);
+        CedarResourceType.ELEMENT, templateId, CedarResourceType.TEMPLATE, instanceId, CedarResourceType.INSTANCE,
+        valueConstraintId, CedarResourceType.VALUE_CONSTRAINT);
     exported.forEach((id, type) -> archiveOf(importDir.resolve("resources"), cedarConfig.getLinkedDataUtil().getUUID(id, type)));
 
     // The installation changes between the export and the import, so an import that restores nothing, or that keeps
@@ -149,6 +160,9 @@ class ImpexRoundTripTest {
     folders.createFolderAsChildOfId(stray, folders.findHomeFolderOf().getResourceId(), strayFolderId);
     String strayInstanceId = cedarConfig.getLinkedDataUtil().buildNewLinkedDataId(CedarResourceType.INSTANCE);
     instances.createTemplateInstance(document(strayInstanceId, "Stray Instance"));
+    String strayValueConstraintId = cedarConfig.getLinkedDataUtil().buildNewLinkedDataId(CedarResourceType.VALUE_CONSTRAINT);
+    valueConstraints.createValueConstraintWithRevision(
+        valueConstraintDocument(strayValueConstraintId, "Stray Value Constraint"));
 
     Console.Run<Integer> imported = Console.run(() -> {
       ImpexImportAll task = new ImpexImportAll();
@@ -161,9 +175,15 @@ class ImpexRoundTripTest {
     assertEquals(0, imported.result(), imported.printed());
     assertNotNull(templates.findTemplate(templateId), "the import restores the template's document");
     assertNotNull(folders.findArtifactById(CedarTemplateId.build(templateId)), "the import restores the template's node");
+    assertNotNull(valueConstraints.findValueConstraint(valueConstraintId),
+        "the import restores the value constraint's document");
+    assertNotNull(folders.findArtifactById(CedarValueConstraintId.build(valueConstraintId)),
+        "the import restores the value constraint's node");
     assertNull(folders.findFolderById(strayFolderId), "the import removes a folder the export does not hold");
     assertNull(instances.findTemplateInstance(strayInstanceId),
         "the import removes an instance document the export does not hold");
+    assertNull(valueConstraints.findValueConstraint(strayValueConstraintId),
+        "the import removes a value constraint document the export does not hold");
 
     export();
     Map<String, Map<String, JsonNode>> before = read(importDir);
@@ -419,6 +439,16 @@ class ImpexRoundTripTest {
     ObjectNode document = JsonMapper.STRICT_MAPPER.createObjectNode();
     document.put("@id", id);
     document.put("schema:name", name);
+    return document;
+  }
+
+  private static JsonNode valueConstraintDocument(String id, String name) {
+    ObjectNode document = JsonMapper.STRICT_MAPPER.createObjectNode();
+    document.put("@id", id);
+    document.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
+    document.put("schema:name", name);
+    document.put("pav:version", "1.0.0");
+    document.put("bibo:status", "bibo:draft");
     return document;
   }
 }

@@ -29,6 +29,7 @@ import org.metadatacenter.server.service.mongodb.TemplateElementServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateFieldServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateInstanceServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateServiceMongoDB;
+import org.metadatacenter.server.service.mongodb.ValueConstraintServiceMongoDB;
 import org.metadatacenter.util.json.JsonMapper;
 
 import java.io.FileOutputStream;
@@ -60,6 +61,7 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
   private static TemplateElementService<String, JsonNode> templateElementService;
   private static TemplateService<String, JsonNode> templateService;
   private static TemplateInstanceService<String, JsonNode> templateInstanceService;
+  private static ValueConstraintService<String, JsonNode> valueConstraintService;
   private static UserService userService;
   private int artifactsWithoutDocument;
 
@@ -92,6 +94,7 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
     resourceTypeList.add(CedarResourceType.ELEMENT);
     resourceTypeList.add(CedarResourceType.TEMPLATE);
     resourceTypeList.add(CedarResourceType.INSTANCE);
+    resourceTypeList.add(CedarResourceType.VALUE_CONSTRAINT);
 
     sortList = new ArrayList<>();
     sortList.add(DEFAULT_SORT);
@@ -119,6 +122,11 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
         mongoClientForDocuments,
         artifactServerConfig.getDatabaseName(),
         artifactServerConfig.getMongoCollectionName(CedarResourceType.INSTANCE));
+
+    valueConstraintService = new ValueConstraintServiceMongoDB(
+        mongoClientForDocuments,
+        artifactServerConfig.getDatabaseName(),
+        artifactServerConfig.getMongoCollectionName(CedarResourceType.VALUE_CONSTRAINT));
 
     userService = getNeoUserService();
 
@@ -249,6 +257,8 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
         response = templateService.findTemplate(id);
       } else if (resourceType == CedarResourceType.INSTANCE) {
         response = templateInstanceService.findTemplateInstance(id);
+      } else if (resourceType == CedarResourceType.VALUE_CONSTRAINT) {
+        response = valueConstraintService.findValueConstraint(id);
       }
     } catch (IOException e) {
       out.error("There was an error retrieving content for: " + resourceType + ":" + id, e);

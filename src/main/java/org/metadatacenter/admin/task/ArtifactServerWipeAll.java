@@ -35,6 +35,7 @@ public class ArtifactServerWipeAll extends AbstractCedarAdminTask {
     emptyCollection(mongoClientForDocuments, templateElementsCollectionName);
     emptyCollection(mongoClientForDocuments, templatesCollectionName);
     emptyCollection(mongoClientForDocuments, templateInstancesCollectionName);
+    emptyCollection(mongoClientForDocuments, valueConstraintsCollectionName);
 
     return 0;
   }

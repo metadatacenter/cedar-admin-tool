@@ -104,7 +104,7 @@ class GraphDbCreateIndicesAndConstraintsTest {
     Set<String> indexes = indexNames();
     for (NodeLabel label : List.of(NodeLabel.GROUP, NodeLabel.USER, NodeLabel.CATEGORY, NodeLabel.FOLDER,
         NodeLabel.ARTIFACT, NodeLabel.FILESYSTEM_RESOURCE, NodeLabel.FIELD, NodeLabel.ELEMENT,
-        NodeLabel.TEMPLATE, NodeLabel.INSTANCE)) {
+        NodeLabel.TEMPLATE, NodeLabel.INSTANCE, NodeLabel.VALUE_CONSTRAINT)) {
       String expected = label.getSimpleLabel() + "_" + id;
       assertTrue(indexes.contains(expected), "missing identifier index " + expected + " in " + indexes);
     }

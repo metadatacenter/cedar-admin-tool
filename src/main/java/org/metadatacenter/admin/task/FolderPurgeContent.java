@@ -102,6 +102,11 @@ public class FolderPurgeContent extends AbstractNeo4JAccessTask {
         return -5;
       }
     }
+    // Purge bypasses the artifact service. Never strand references, even in another folder.
+    if (artifacts.stream().anyMatch(r -> r.getType() == CedarResourceType.VALUE_CONSTRAINT)) {
+      out.error("Refusing to purge a folder containing value constraints. Nothing was deleted.");
+      return -5;
+    }
     int artifactCount = artifacts.size();
     int subfolderCount = subfolders.size();
 

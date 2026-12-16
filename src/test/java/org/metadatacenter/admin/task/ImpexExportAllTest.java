@@ -22,11 +22,13 @@ import org.metadatacenter.model.folderserver.basic.FolderServerField;
 import org.metadatacenter.model.folderserver.basic.FolderServerFolder;
 import org.metadatacenter.model.folderserver.basic.FolderServerSchemaArtifact;
 import org.metadatacenter.model.folderserver.basic.FolderServerTemplate;
+import org.metadatacenter.model.folderserver.basic.FolderServerValueConstraint;
 import org.metadatacenter.rest.context.CedarRequestContext;
 import org.metadatacenter.rest.context.CedarRequestContextFactory;
 import org.metadatacenter.server.FolderServiceSession;
 import org.metadatacenter.server.service.mongodb.TemplateFieldServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateServiceMongoDB;
+import org.metadatacenter.server.service.mongodb.ValueConstraintServiceMongoDB;
 import org.metadatacenter.util.json.JsonMapper;
 import org.metadatacenter.util.test.EmbeddedCedarMongo;
 import org.metadatacenter.util.test.EmbeddedCedarNeo4j;
@@ -60,6 +62,7 @@ class ImpexExportAllTest {
   private static CedarRequestContext user1;
   private static TemplateServiceMongoDB templates;
   private static TemplateFieldServiceMongoDB fields;
+  private static ValueConstraintServiceMongoDB valueConstraints;
 
   @BeforeAll
   static void startTheStores() throws Exception {
@@ -73,6 +76,8 @@ class ImpexExportAllTest {
         store.getMongoCollectionName(CedarResourceType.TEMPLATE));
     fields = new TemplateFieldServiceMongoDB(client, store.getDatabaseName(),
         store.getMongoCollectionName(CedarResourceType.FIELD));
+    valueConstraints = new ValueConstraintServiceMongoDB(client, store.getDatabaseName(),
+        store.getMongoCollectionName(CedarResourceType.VALUE_CONSTRAINT));
     user1 = CedarRequestContextFactory.fromUser(TestAuthUtil.getTestUser1(cedarConfig));
   }
 
@@ -86,8 +91,12 @@ class ImpexExportAllTest {
     assertNotNull(folders.createFolderAsChildOfId(folder, folders.findHomeFolderOf().getResourceId(), folderId));
     String fieldId = artifact(folders, folderId, new FolderServerField(), CedarResourceType.FIELD, "Export Field");
     String templateId = artifact(folders, folderId, new FolderServerTemplate(), CedarResourceType.TEMPLATE, "Export Template");
+    String valueConstraintId = artifact(folders, folderId, new FolderServerValueConstraint(),
+        CedarResourceType.VALUE_CONSTRAINT, "Export Value Constraint");
     fields.createTemplateField(document(fieldId, "Export Field"));
     templates.createTemplate(document(templateId, "Export Template"));
+    valueConstraints.createValueConstraintWithRevision(
+        valueConstraintDocument(valueConstraintId, "Export Value Constraint"));
 
     Path exportDir = Path.of(cedarConfig.getImportExportConfig().getExportDir());
     FileUtils.deleteDirectory(exportDir.toFile());
@@ -122,6 +131,17 @@ class ImpexExportAllTest {
     String folderUuid = cedarConfig.getLinkedDataUtil().getUUID(folderId.getId(), CedarResourceType.FOLDER);
     assertTrue(templateArchive.toString().contains("/" + folderUuid + "/"),
         "the template should be exported under its folder: " + templateArchive);
+
+    Path vcArchive = archiveOf(exportDir.resolve("resources"),
+        cedarConfig.getLinkedDataUtil().getUUID(valueConstraintId, CedarResourceType.VALUE_CONSTRAINT));
+    Map<String, JsonNode> vcParts = read(vcArchive);
+    assertEquals(valueConstraints.findValueConstraint(valueConstraintId),
+        vcParts.get(ImportExportConstants.CONTENT_SUFFIX),
+        "the archive should hold the value constraint's document as the artifact store has it");
+    assertEquals(valueConstraintId, vcParts.get(ImportExportConstants.NODE_SUFFIX).get("@id").asText());
+    assertEquals("Export Value Constraint", vcParts.get(ImportExportConstants.NODE_SUFFIX).get("schema:name").asText());
+    assertTrue(vcArchive.toString().contains("/" + folderUuid + "/"),
+        "the value constraint should be exported under its folder: " + vcArchive);
   }
 
   /**
@@ -209,6 +229,16 @@ class ImpexExportAllTest {
     ObjectNode document = JsonMapper.STRICT_MAPPER.createObjectNode();
     document.put("@id", id);
     document.put("schema:name", name);
+    return document;
+  }
+
+  private static JsonNode valueConstraintDocument(String id, String name) {
+    ObjectNode document = JsonMapper.STRICT_MAPPER.createObjectNode();
+    document.put("@id", id);
+    document.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
+    document.put("schema:name", name);
+    document.put("pav:version", "1.0.0");
+    document.put("bibo:status", "bibo:draft");
     return document;
   }
 

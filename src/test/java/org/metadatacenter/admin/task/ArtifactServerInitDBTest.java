@@ -13,15 +13,17 @@ import org.metadatacenter.config.environment.CedarEnvironmentVariableProvider;
 import org.metadatacenter.model.SystemComponent;
 import org.metadatacenter.util.test.EmbeddedCedarMongo;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The native path that provisions the artifact store: a unique index on {@code @id} in each of the
- * four artifact collections. The artifact server neither creates that index nor notices its
+ * five artifact collections. The artifact server neither creates that index nor notices its
  * absence, and without it two concurrent creates of one identifier both succeed and every lookup is
  * a full scan. Production ran for years without it, so the task that creates it is tested against a
  * real MongoDB rather than trusted.
@@ -33,18 +35,33 @@ class ArtifactServerInitDBTest {
     EmbeddedCedarMongo.startAndRedirectEnvironment();
   }
 
-  @Test
-  void theTaskCreatesAUniqueIdIndexOnEveryArtifactCollection() {
+  private static ArtifactServerInitDB preparedTask() {
     CedarConfig cedarConfig = CedarConfig.getInstance(CedarEnvironmentVariableProvider.getFor(SystemComponent.ADMIN_TOOL));
     CedarDataServices.initializeMongoClientFactoryForDocuments(cedarConfig.getArtifactServerConfig().getMongoConnection());
     ArtifactServerInitDB task = new ArtifactServerInitDB();
     task.injectConfig(cedarConfig);
     task.setOutput(new AdminOutput());
     task.init();
-    MongoDatabase database = CedarDataServices.getInstance().getMongoClientFactoryForDocuments().getClient()
+    return task;
+  }
+
+  private static MongoDatabase database(ArtifactServerInitDB task) {
+    return CedarDataServices.getInstance().getMongoClientFactoryForDocuments().getClient()
         .getDatabase(task.mongoDatabaseName);
+  }
+
+  private static boolean hasUniqueIdIndex(MongoCollection<Document> collection) {
+    return collection.listIndexes().into(new ArrayList<>()).stream()
+        .anyMatch(candidate -> new Document("@id", 1).equals(candidate.get("key", Document.class))
+            && candidate.getBoolean("unique", false));
+  }
+
+  @Test
+  void theTaskCreatesAUniqueIdIndexOnEveryArtifactCollection() {
+    ArtifactServerInitDB task = preparedTask();
+    MongoDatabase database = database(task);
     List<String> collections = List.of(task.templateFieldsCollectionName, task.templateElementsCollectionName,
-        task.templatesCollectionName, task.templateInstancesCollectionName);
+        task.templatesCollectionName, task.templateInstancesCollectionName, task.valueConstraintsCollectionName);
     assertEquals(EmbeddedCedarMongo.ARTIFACT_COLLECTIONS, collections,
         "the task should provision the collections the artifact server uses");
 
@@ -57,7 +74,7 @@ class ArtifactServerInitDBTest {
 
     for (String name : collections) {
       MongoCollection<Document> collection = database.getCollection(name);
-      Document index = collection.listIndexes().into(new java.util.ArrayList<>()).stream()
+      Document index = collection.listIndexes().into(new ArrayList<>()).stream()
           .filter(candidate -> new Document("@id", 1).equals(candidate.get("key", Document.class)))
           .findFirst()
           .orElseThrow(() -> new AssertionError(name + " has no index on @id"));
@@ -72,6 +89,110 @@ class ArtifactServerInitDBTest {
       } finally {
         collection.deleteMany(new Document("@id", id));
       }
+    }
+  }
+
+  @Test
+  void upgradingAnExistingStoreAddsTheValueConstraintsIndexWithoutTouchingExistingData() {
+    ArtifactServerInitDB task = preparedTask();
+    MongoDatabase database = database(task);
+    assertEquals(0, task.execute());
+
+    String existingTemplateId = "https://repo.metadatacenter.orgx/templates/existing-before-upgrade";
+    MongoCollection<Document> templates = database.getCollection(task.templatesCollectionName);
+    MongoCollection<Document> valueConstraints = database.getCollection(task.valueConstraintsCollectionName);
+    try {
+      templates.insertOne(new Document("@id", existingTemplateId).append("schema:name", "Existing Template"));
+      // Simulate an installation provisioned before value-constraints existed.
+      valueConstraints.drop();
+      assertFalse(hasUniqueIdIndex(valueConstraints));
+
+      assertEquals(0, task.execute(), "upgrading an existing store should succeed");
+      assertEquals(0, task.execute(), "repeating the upgrade should be idempotent");
+      assertTrue(hasUniqueIdIndex(valueConstraints), "value-constraints should carry a unique @id index after upgrade");
+      assertEquals(1, templates.countDocuments(new Document("@id", existingTemplateId)),
+          "existing documents in other collections must remain untouched");
+    } finally {
+      templates.deleteMany(new Document("@id", existingTemplateId));
+      assertEquals(0, task.execute());
+    }
+  }
+
+  @Test
+  void anAliasedValueConstraintCollectionIsRefused() throws Exception {
+    ArtifactServerInitDB task = preparedTask();
+    task.valueConstraintsCollectionName = task.templateFieldsCollectionName;
+    Console.Run<Integer> refused = Console.run(task::execute);
+    assertEquals(-1, refused.result(), refused.printed());
+    assertTrue(refused.printed().contains("separate MongoDB collection"), refused.printed());
+  }
+
+  @Test
+  void missingCollectionConfigurationIsRefusedBeforeAnythingChanges() throws Exception {
+    ArtifactServerInitDB task = preparedTask();
+    MongoDatabase database = database(task);
+    MongoCollection<Document> valueConstraints = database.getCollection(task.valueConstraintsCollectionName);
+    try {
+      valueConstraints.dropIndexes();
+      task.valueConstraintsCollectionName = null;
+
+      Console.Run<Integer> refused = Console.run(task::execute);
+
+      assertEquals(-1, refused.result(), refused.printed());
+      assertTrue(refused.printed().contains("Missing MongoDB collection configuration for 'value-constraint'"),
+          refused.printed());
+      assertTrue(refused.printed().contains("Nothing was changed."), refused.printed());
+      assertFalse(hasUniqueIdIndex(valueConstraints), "no index should be created when configuration is incomplete");
+    } finally {
+      assertEquals(0, preparedTask().execute());
+    }
+  }
+
+  @Test
+  void duplicateIdsInAnUnindexedCollectionAreRefusedBeforeAnythingChanges() throws Exception {
+    ArtifactServerInitDB task = preparedTask();
+    MongoDatabase database = database(task);
+    MongoCollection<Document> fields = database.getCollection(task.templateFieldsCollectionName);
+    MongoCollection<Document> valueConstraints = database.getCollection(task.valueConstraintsCollectionName);
+    String duplicateId = "https://repo.metadatacenter.orgx/value-constraints/duplicate-before-init";
+    try {
+      fields.dropIndexes();
+      valueConstraints.dropIndexes();
+      valueConstraints.insertOne(new Document("@id", duplicateId));
+      valueConstraints.insertOne(new Document("@id", duplicateId));
+
+      Console.Run<Integer> refused = Console.run(task::execute);
+
+      assertEquals(-1, refused.result(), refused.printed());
+      assertTrue(refused.printed().contains(task.valueConstraintsCollectionName + ".@id"), refused.printed());
+      assertTrue(refused.printed().contains(duplicateId), refused.printed());
+      assertTrue(refused.printed().contains("Nothing was changed."), refused.printed());
+      assertFalse(hasUniqueIdIndex(fields), "earlier collections should not be modified when a prerequisite fails");
+      assertFalse(hasUniqueIdIndex(valueConstraints));
+    } finally {
+      valueConstraints.deleteMany(new Document("@id", duplicateId));
+      assertEquals(0, preparedTask().execute());
+    }
+  }
+
+  @Test
+  void aNonUniqueIdIndexIsRefusedBeforeAnythingChanges() throws Exception {
+    ArtifactServerInitDB task = preparedTask();
+    MongoDatabase database = database(task);
+    MongoCollection<Document> valueConstraints = database.getCollection(task.valueConstraintsCollectionName);
+    try {
+      valueConstraints.dropIndexes();
+      valueConstraints.createIndex(new Document("@id", 1));
+
+      Console.Run<Integer> refused = Console.run(task::execute);
+
+      assertEquals(-1, refused.result(), refused.printed());
+      assertTrue(refused.printed().contains("non-unique index"), refused.printed());
+      assertTrue(refused.printed().contains("Nothing was changed."), refused.printed());
+      assertFalse(hasUniqueIdIndex(valueConstraints));
+    } finally {
+      valueConstraints.dropIndexes();
+      assertEquals(0, preparedTask().execute());
     }
   }
 }
