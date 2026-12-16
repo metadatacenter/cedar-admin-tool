@@ -38,6 +38,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -64,6 +65,7 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
   private static ValueConstraintService<String, JsonNode> valueConstraintService;
   private static UserService userService;
   private int artifactsWithoutDocument;
+  private Map<CedarResourceType, Integer> exportedCounts;
 
 
   public ImpexExportAll() {
@@ -154,6 +156,7 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
     out.info("Exporting resources");
     Path resourceExportPath = exportPath.resolve("resources");
     artifactsWithoutDocument = 0;
+    exportedCounts = new EnumMap<>(CedarResourceType.class);
     walkFolder(resourceExportPath, rootFolder, 0);
 
     // Such an artifact is exported with JSON null as its document, and impex-importAll refuses the export.
@@ -168,6 +171,13 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
           + " not written, so the export is incomplete.");
       return -1;
     }
+    out.info("Exported "
+        + exportedCounts.getOrDefault(CedarResourceType.FOLDER, 0) + " folders, "
+        + exportedCounts.getOrDefault(CedarResourceType.FIELD, 0) + " fields, "
+        + exportedCounts.getOrDefault(CedarResourceType.ELEMENT, 0) + " elements, "
+        + exportedCounts.getOrDefault(CedarResourceType.TEMPLATE, 0) + " templates, "
+        + exportedCounts.getOrDefault(CedarResourceType.INSTANCE, 0) + " instances, and "
+        + exportedCounts.getOrDefault(CedarResourceType.VALUE_CONSTRAINT, 0) + " value constraints.");
     return 0;
   }
 
@@ -207,6 +217,7 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
     contents.put(ImportExportConstants.INCOMING_SUFFIX, incomingArcs);
 
     createZippedContent(folderDir, uuid, contents);
+    exportedCounts.merge(CedarResourceType.FOLDER, 1, Integer::sum);
 
     logProgress("folder", idx);
 
@@ -242,6 +253,7 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
     contents.put(ImportExportConstants.INCOMING_SUFFIX, incomingArcs);
 
     createZippedContent(wrapperDir, uuid, contents);
+    exportedCounts.merge(resourceType, 1, Integer::sum);
 
     logProgress("artifact", idx);
   }

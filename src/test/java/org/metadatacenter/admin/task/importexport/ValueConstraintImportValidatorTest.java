@@ -1,0 +1,674 @@
+package org.metadatacenter.admin.task.importexport;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.metadatacenter.model.BiboStatus;
+import org.metadatacenter.model.CedarResourceType;
+import org.metadatacenter.model.ModelNodeNames;
+import org.metadatacenter.util.json.JsonMapper;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class ValueConstraintImportValidatorTest {
+
+  private static final String VC_STRING_ID = "https://repo.metadatacenter.org/value-constraints/10000000-0000-4000-8000-000000000001";
+  private static final String VC_STRING_V2_ID = "https://repo.metadatacenter.org/value-constraints/10000000-0000-4000-8000-000000000011";
+  private static final String VC_NUMERIC_ID = "https://repo.metadatacenter.org/value-constraints/10000000-0000-4000-8000-000000000002";
+  private static final String VC_CODED_ID = "https://repo.metadatacenter.org/value-constraints/10000000-0000-4000-8000-000000000003";
+  private static final String FIELD_ID = "https://repo.metadatacenter.org/template-fields/20000000-0000-4000-8000-000000000001";
+  private static final String TEMPLATE_ID = "https://repo.metadatacenter.org/templates/30000000-0000-4000-8000-000000000001";
+  private static final String FOLDER_ID = "https://repo.metadatacenter.org/folders/40000000-0000-4000-8000-000000000001";
+  private static final String USER_ID = "https://metadatacenter.org/users/50000000-0000-4000-8000-000000000001";
+
+  @TempDir
+  Path tempDir;
+
+  @Test
+  void acceptsLegacyFourFamilyArchiveWithoutValueConstraints() throws Exception {
+    Path folder = writeArchive("folder.zip", node(FOLDER_ID, "folder", null, null, null), null, arcs());
+    ObjectNode legacyField = JsonMapper.STRICT_MAPPER.createObjectNode();
+    legacyField.put("@id", FIELD_ID);
+    legacyField.put("@type", CedarResourceType.AtType.FIELD);
+    legacyField.put("schema:name", "Legacy Inline Field");
+    legacyField.put("schema:schemaVersion", "1.6.0");
+    legacyField.putObject("_ui").put("inputType", "textfield");
+    ObjectNode vc = legacyField.putObject("_valueConstraints");
+    vc.put("requiredValue", false);
+    vc.put("minLength", 2);
+    Path field = writeArchive("field.zip", node(FIELD_ID, "field", "1.0.0", "bibo:draft", null), legacyField,
+        arcs(arc(FOLDER_ID, FIELD_ID, "CONTAINS"), arc(USER_ID, FIELD_ID, "OWNS")));
+
+    var result = ValueConstraintImportValidator.validateResourceArchives(List.of(folder, field));
+
+    assertTrue(result.isValid(), () -> "unexpected errors: " + result.errors());
+    assertEquals(1, result.resourceCounts().get(CedarResourceType.FOLDER));
+    assertEquals(1, result.resourceCounts().get(CedarResourceType.FIELD));
+    assertEquals(0, result.valueConstraintCount());
+    assertEquals(0, result.boundFieldCount());
+  }
+
+  @Test
+  void acceptsValidStandaloneValueConstraintsAndBoundFieldsIncludingNestedAndRepeated() throws Exception {
+    ObjectNode strVcDoc = standaloneStringDoc(VC_STRING_ID, "1.2.2", BiboStatus.PUBLISHED.getValue(), null);
+    Path strVc = writeArchive("vc-str.zip",
+        node(VC_STRING_ID, "value-constraint", "1.2.2", BiboStatus.PUBLISHED.getValue(), null), strVcDoc,
+        arcs(arc(FOLDER_ID, VC_STRING_ID, "CONTAINS"), arc(USER_ID, VC_STRING_ID, "VIEWER_ROLE")));
+
+    ObjectNode strVcV2Doc = standaloneStringDoc(VC_STRING_V2_ID, "1.3.0", BiboStatus.DRAFT.getValue(), VC_STRING_ID);
+    Path strVcV2 = writeArchive("vc-str-v2.zip",
+        node(VC_STRING_V2_ID, "value-constraint", "1.3.0", BiboStatus.DRAFT.getValue(), VC_STRING_ID), strVcV2Doc,
+        arcs(arc(VC_STRING_V2_ID, VC_STRING_ID, "PREVIOUSVERSION")));
+
+    ObjectNode numVcDoc = standaloneNumericDoc(VC_NUMERIC_ID, "1.3.3", BiboStatus.PUBLISHED.getValue());
+    Path numVc = writeArchive("vc-num.zip",
+        node(VC_NUMERIC_ID, "value-constraint", "1.3.3", BiboStatus.PUBLISHED.getValue(), null), numVcDoc, arcs());
+
+    ObjectNode codedVcDoc = standaloneCodedDoc(VC_CODED_ID, "1.0.0", BiboStatus.PUBLISHED.getValue());
+    Path codedVc = writeArchive("vc-coded.zip",
+        node(VC_CODED_ID, "value-constraint", "1.0.0", BiboStatus.PUBLISHED.getValue(), null), codedVcDoc, arcs());
+
+    Path boundField = writeArchive("bound-field.zip",
+        node(FIELD_ID, "field", "1.0.0", BiboStatus.DRAFT.getValue(), null),
+        boundTextFieldDoc(FIELD_ID, VC_STRING_ID, "1.2.2"), arcs());
+
+    var definitions = Map.of(VC_STRING_ID, strVcDoc, VC_NUMERIC_ID, numVcDoc, VC_CODED_ID, codedVcDoc);
+    String yaml = """
+        type: template
+        name: Specimens
+        children:
+          - key: specimenId
+            type: text-field
+            name: Specimen identifier
+            constraint: {id: "%s", version: 1.2.2}
+          - key: viability
+            type: numeric-field
+            name: Viability
+            constraint: {id: "%s", version: 1.3.3}
+            configuration:
+              multiple: true
+          - key: cellElement
+            type: element
+            name: Cell
+            children:
+              - key: cellType
+                type: controlled-term-field
+                name: Cell type
+                constraint: {id: "%s", version: 1.0.0}
+        """.formatted(VC_STRING_ID, VC_NUMERIC_ID, VC_CODED_ID);
+    ObjectNode template = (ObjectNode) JsonMapper.STRICT_MAPPER.readTree(
+        org.metadatacenter.util.artifact.ArtifactYamlTranscoder.yamlToJsonString(yaml, CedarResourceType.TEMPLATE, null,
+            id -> java.util.Optional.of(new org.metadatacenter.artifacts.model.reader.JsonValueConstraintReader()
+                .readValueConstraintArtifact(definitions.get(id.toString()))), null));
+    template.put("@id", TEMPLATE_ID);
+    Path templateArchive = writeArchive("template.zip",
+        node(TEMPLATE_ID, "template", "1.0.0", BiboStatus.DRAFT.getValue(), null), template, arcs());
+
+    var result = ValueConstraintImportValidator.validateResourceArchives(
+        List.of(strVc, strVcV2, numVc, codedVc, boundField, templateArchive));
+
+    assertTrue(result.isValid(), () -> "unexpected errors: " + result.errors());
+    assertEquals(4, result.valueConstraintCount());
+    assertEquals(4, result.boundFieldCount());
+  }
+
+  @Test
+  void refusesBoundFieldWithMissingDraftOrWrongVersionDependency() throws Exception {
+    ObjectNode draftVcDoc = standaloneStringDoc(VC_STRING_ID, "0.0.1", BiboStatus.DRAFT.getValue(), null);
+    Path draftVc = writeArchive("vc-draft.zip",
+        node(VC_STRING_ID, "value-constraint", "0.0.1", BiboStatus.DRAFT.getValue(), null), draftVcDoc, arcs());
+
+    ObjectNode pubNumDoc = standaloneNumericDoc(VC_NUMERIC_ID, "2.0.0", BiboStatus.PUBLISHED.getValue());
+    Path pubNum = writeArchive("vc-num.zip",
+        node(VC_NUMERIC_ID, "value-constraint", "2.0.0", BiboStatus.PUBLISHED.getValue(), null), pubNumDoc, arcs());
+
+    Path missingRefField = writeArchive("missing-ref.zip",
+        node(FIELD_ID, "field", "1.0.0", BiboStatus.DRAFT.getValue(), null),
+        boundTextFieldDoc(FIELD_ID, VC_CODED_ID, "1.0.0"), arcs());
+    Path draftRefField = writeArchive("draft-ref.zip",
+        node(FIELD_ID + "a", "field", "1.0.0", BiboStatus.DRAFT.getValue(), null),
+        boundTextFieldDoc(FIELD_ID + "a", VC_STRING_ID, "0.0.1"), arcs());
+    Path wrongVersionField = writeArchive("wrong-ver.zip",
+        node(FIELD_ID + "b", "field", "1.0.0", BiboStatus.DRAFT.getValue(), null),
+        boundNumericFieldDoc(VC_NUMERIC_ID, "1.3.3"), arcs());
+
+    var result = ValueConstraintImportValidator.validateResourceArchives(
+        List.of(draftVc, pubNum, missingRefField, draftRefField, wrongVersionField));
+
+    assertFalse(result.isValid());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("missing value constraint")), () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("non-published value constraint")), () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("but import holds version '2.0.0'")), () -> "" + result.errors());
+  }
+
+  @Test
+  void refusesTamperedEffectiveRulesAndIncompatibleFieldKinds() throws Exception {
+    Path strVc = writeArchive("vc-str.zip",
+        node(VC_STRING_ID, "value-constraint", "1.2.2", BiboStatus.PUBLISHED.getValue(), null),
+        standaloneStringDoc(VC_STRING_ID, "1.2.2", BiboStatus.PUBLISHED.getValue(), null), arcs());
+    Path numVc = writeArchive("vc-num.zip",
+        node(VC_NUMERIC_ID, "value-constraint", "1.3.3", BiboStatus.PUBLISHED.getValue(), null),
+        standaloneNumericDoc(VC_NUMERIC_ID, "1.3.3", BiboStatus.PUBLISHED.getValue()), arcs());
+    Path codedVc = writeArchive("vc-coded.zip",
+        node(VC_CODED_ID, "value-constraint", "1.0.0", BiboStatus.PUBLISHED.getValue(), null),
+        standaloneCodedDoc(VC_CODED_ID, "1.0.0", BiboStatus.PUBLISHED.getValue()), arcs());
+
+    // These controls must pass before changing the rules. Otherwise a malformed test envelope
+    // could make the tampering cases pass for an unrelated reason.
+    for (ObjectNode control : List.of(boundTextFieldDoc(FIELD_ID, VC_STRING_ID, "1.2.2"),
+        boundNumericFieldDoc(VC_NUMERIC_ID, "1.3.3"), boundCodedFieldDoc(VC_CODED_ID, "1.0.0"))) {
+      Path good = writeArchive("control.zip", node(FIELD_ID, "field", "1.0.0", BiboStatus.DRAFT.getValue(), null),
+          control, arcs());
+      var checked = ValueConstraintImportValidator.validateResourceArchives(List.of(strVc, numVc, codedVc, good));
+      assertTrue(checked.isValid(), () -> "" + checked.errors());
+    }
+    ObjectNode tamperedText = boundTextFieldDoc(FIELD_ID, VC_STRING_ID, "1.2.2");
+    ((ObjectNode) tamperedText.get("_valueConstraints")).put("minLength", 1);
+    Path tamperedTextArchive = writeArchive("tampered-text.zip",
+        node(FIELD_ID, "field", "1.0.0", BiboStatus.DRAFT.getValue(), null), tamperedText, arcs());
+
+    ObjectNode tamperedNum = boundNumericFieldDoc(VC_NUMERIC_ID, "1.3.3");
+    ((ObjectNode) tamperedNum.get("_valueConstraints")).put("maxValue", 999);
+    Path tamperedNumArchive = writeArchive("tampered-num.zip",
+        node(FIELD_ID + "2", "field", "1.0.0", BiboStatus.DRAFT.getValue(), null), tamperedNum, arcs());
+
+    ObjectNode tamperedCoded = boundCodedFieldDoc(VC_CODED_ID, "1.0.0");
+    ((ArrayNode) tamperedCoded.get("_valueConstraints").get("branches")).removeAll();
+    Path tamperedCodedArchive = writeArchive("tampered-coded.zip",
+        node(FIELD_ID + "3", "field", "1.0.0", BiboStatus.DRAFT.getValue(), null), tamperedCoded, arcs());
+
+    // Wrong field kind: numeric constraint bound to a text field.
+    ObjectNode wrongKind = boundTextFieldDoc(FIELD_ID + "4", VC_NUMERIC_ID, "1.3.3");
+    Path wrongKindArchive = writeArchive("wrong-kind.zip",
+        node(FIELD_ID + "4", "field", "1.0.0", BiboStatus.DRAFT.getValue(), null), wrongKind, arcs());
+
+    // Wrong schemaVersion: 1.6.0 on a bound field.
+    ObjectNode wrongSchemaVersion = boundTextFieldDoc(FIELD_ID + "5", VC_STRING_ID, "1.2.2");
+    wrongSchemaVersion.put("schema:schemaVersion", "1.6.0");
+    Path wrongSchemaVersionArchive = writeArchive("wrong-sv.zip",
+        node(FIELD_ID + "5", "field", "1.0.0", BiboStatus.DRAFT.getValue(), null), wrongSchemaVersion, arcs());
+
+    var result = ValueConstraintImportValidator.validateResourceArchives(List.of(
+        strVc, numVc, codedVc, tamperedTextArchive, tamperedNumArchive, tamperedCodedArchive,
+        wrongKindArchive, wrongSchemaVersionArchive));
+
+    assertFalse(result.isValid());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("bound text field effective rules")), () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("bound numeric field effective rules")), () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("bound controlled-term field effective rules")), () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("incompatible with numeric value constraint")), () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("requires schema:schemaVersion '1.7.0'")), () -> "" + result.errors());
+  }
+
+  @Test
+  void refusesUnsupportedCompositionAndInvalidStandaloneDefinitions() throws Exception {
+    ObjectNode compositeVc = standaloneCodedDoc(VC_CODED_ID, "1.0.0", BiboStatus.DRAFT.getValue());
+    ((ObjectNode) compositeVc.get("_valueConstraints")).putArray("exclude")
+        .addObject().put("type", "reference").put("id", VC_STRING_ID).put("version", "1.0.0");
+    ((ArrayNode) compositeVc.get("_valueConstraints").get("values"))
+        .addObject().put("type", "intersection").putArray("of");
+    Path compositeArchive = writeArchive("vc-comp.zip",
+        node(VC_CODED_ID, "value-constraint", "1.0.0", BiboStatus.DRAFT.getValue(), null), compositeVc, arcs());
+
+    ObjectNode badStringVc = standaloneStringDoc(VC_STRING_ID, "0.0.0", BiboStatus.DRAFT.getValue(), null);
+    badStringVc.putObject("_ui").put("inputType", "textfield");
+    ObjectNode badStrRules = (ObjectNode) badStringVc.get("_valueConstraints");
+    badStrRules.put("minLength", 10);
+    badStrRules.put("maxLength", 5);
+    badStrRules.put("regex", "[unclosed");
+    badStrRules.put("requiredValue", true);
+    Path badStringArchive = writeArchive("vc-bad-str.zip",
+        node(VC_STRING_ID, "value-constraint", "1.0.0", BiboStatus.PUBLISHED.getValue(), null), badStringVc, arcs());
+
+    ObjectNode badNumVc = standaloneNumericDoc(VC_NUMERIC_ID, "1.0.0", BiboStatus.DRAFT.getValue());
+    ObjectNode badNumRules = (ObjectNode) badNumVc.get("_valueConstraints");
+    badNumRules.put("datatype", "xsd:int");
+    badNumRules.put("minValue", 50);
+    badNumRules.put("maxValue", 10);
+    badNumRules.put("decimalPlaces", 2);
+    Path badNumArchive = writeArchive("vc-bad-num.zip",
+        node(VC_NUMERIC_ID, "value-constraint", "1.0.0", BiboStatus.DRAFT.getValue(), null), badNumVc, arcs());
+
+    var result = ValueConstraintImportValidator.validateResourceArchives(
+        List.of(compositeArchive, badStringArchive, badNumArchive));
+
+    assertFalse(result.isValid());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("_valueConstraints.exclude")), () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("unsupported composition operator 'intersection'")), () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("must not contain '_ui'")), () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("vc-bad-num.zip: invalid standalone definition")),
+        () -> "" + result.errors());
+  }
+
+  @Test
+  void rejectsEachInvalidRuleIndependentlyOfOtherArchiveErrors() throws Exception {
+    int i = 0;
+    for (ObjectNode invalid : List.of(
+        JsonMapper.STRICT_MAPPER.createObjectNode().put("datatype", "xsd:string").put("minLength", 10).put("maxLength", 1),
+        JsonMapper.STRICT_MAPPER.createObjectNode().put("datatype", "xsd:string").put("regex", "[unclosed"),
+        JsonMapper.STRICT_MAPPER.createObjectNode().put("datatype", "xsd:int").put("decimalPlaces", 2),
+        JsonMapper.STRICT_MAPPER.createObjectNode().put("datatype", "xsd:string").put("requiredValue", true))) {
+      ObjectNode definition = standaloneStringDoc(VC_STRING_ID, "1.0.0", BiboStatus.DRAFT.getValue(), null);
+      definition.set("_valueConstraints", invalid);
+      Path file = writeArchive("invalid-rule-" + ++i + ".zip",
+          node(VC_STRING_ID, "value-constraint", "1.0.0", BiboStatus.DRAFT.getValue(), null), definition, arcs());
+      assertFalse(ValueConstraintImportValidator.validateResourceArchives(List.of(file)).isValid(), invalid::toString);
+    }
+  }
+
+  @Test
+  void refusesMissingDuplicateAndCyclicPredecessorChainsAndUnknownArcLabels() throws Exception {
+    ObjectNode vc1 = standaloneStringDoc(VC_STRING_ID, "1.0.0", BiboStatus.PUBLISHED.getValue(), VC_STRING_V2_ID);
+    ObjectNode vc2 = standaloneStringDoc(VC_STRING_V2_ID, "1.1.0", BiboStatus.DRAFT.getValue(), VC_STRING_ID);
+    String thirdId = "https://repo.metadatacenter.org/value-constraints/10000000-0000-4000-8000-000000000099";
+    ObjectNode vc3 = standaloneStringDoc(thirdId, "1.2.0", BiboStatus.DRAFT.getValue(), VC_STRING_ID);
+
+    Path a1 = writeArchive("vc1.zip", node(VC_STRING_ID, "value-constraint", "1.0.0", BiboStatus.PUBLISHED.getValue(), VC_STRING_V2_ID),
+        vc1, arcs(arc(USER_ID, VC_STRING_ID, "UNKNOWN_FUTURE_RELATION")));
+    Path a2 = writeArchive("vc2.zip", node(VC_STRING_V2_ID, "value-constraint", "1.1.0", BiboStatus.DRAFT.getValue(), VC_STRING_ID),
+        vc2, arcs());
+    Path a3 = writeArchive("vc3.zip", node(thirdId, "value-constraint", "1.2.0", BiboStatus.DRAFT.getValue(), VC_STRING_ID),
+        vc3, arcs());
+
+    var result = ValueConstraintImportValidator.validateResourceArchives(List.of(a1, a2, a3));
+
+    assertFalse(result.isValid());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("unsupported relation label 'UNKNOWN_FUTURE_RELATION'")),
+        () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("duplicate successor for pav:previousVersion")),
+        () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("cycle detected")),
+        () -> "" + result.errors());
+  }
+
+  @Test
+  void validatesAuxiliaryArchivesAndRejectsCorruptArchives() throws Exception {
+    ObjectNode userNode = JsonMapper.STRICT_MAPPER.createObjectNode().put("@id", USER_ID);
+    ObjectNode userDoc = JsonMapper.STRICT_MAPPER.createObjectNode().put("@id", USER_ID);
+    Path validUser = writeArchive("user-ok.zip", userNode, userDoc, arcs());
+    assertNull(ValueConstraintImportValidator.validateAuxiliaryArchive(validUser, true));
+
+    Path badArcUser = writeArchive("user-bad-arc.zip", userNode, userDoc,
+        arcs(arc(USER_ID, USER_ID, "NOT_A_LABEL")));
+    assertNotNull(ValueConstraintImportValidator.validateAuxiliaryArchive(badArcUser, true));
+
+    Path missingContentUser = writeArchive("user-no-content.zip", userNode, null, arcs());
+    assertNotNull(ValueConstraintImportValidator.validateAuxiliaryArchive(missingContentUser, true));
+    assertNull(ValueConstraintImportValidator.validateAuxiliaryArchive(missingContentUser, false));
+
+    Path corrupt = tempDir.resolve("corrupt.zip");
+    Files.writeString(corrupt, "not a zip");
+    assertNotNull(ValueConstraintImportValidator.validateAuxiliaryArchive(corrupt, false));
+    var corruptResult = ValueConstraintImportValidator.validateResourceArchives(List.of(corrupt));
+    assertFalse(corruptResult.isValid());
+    assertTrue(corruptResult.errors().get(0).contains("cannot be read"));
+  }
+
+  @Test
+  void refusesMalformedValueConstraintRefAndUnbound170Schema() throws Exception {
+    ObjectNode malformedRefField = JsonMapper.STRICT_MAPPER.createObjectNode();
+    malformedRefField.put("@id", FIELD_ID);
+    malformedRefField.put("@type", CedarResourceType.AtType.FIELD);
+    malformedRefField.put("schema:schemaVersion", "1.7.0");
+    ObjectNode ref = malformedRefField.putObject(ModelNodeNames.VALUE_CONSTRAINT_REF);
+    ref.put("id", VC_STRING_ID);
+    ref.put("version", "1.0.0");
+    ref.put("extra", "not-allowed");
+    Path malformed = writeArchive("malformed-ref.zip",
+        node(FIELD_ID, "field", "1.0.0", BiboStatus.DRAFT.getValue(), null), malformedRefField, arcs());
+
+    ObjectNode unbound170 = JsonMapper.STRICT_MAPPER.createObjectNode();
+    unbound170.put("@id", FIELD_ID + "u");
+    unbound170.put("@type", CedarResourceType.AtType.FIELD);
+    unbound170.put("schema:schemaVersion", "1.7.0");
+    Path unbound = writeArchive("unbound-170.zip",
+        node(FIELD_ID + "u", "field", "1.0.0", BiboStatus.DRAFT.getValue(), null), unbound170, arcs());
+
+    var result = ValueConstraintImportValidator.validateResourceArchives(List.of(malformed, unbound));
+    assertFalse(result.isValid());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("must contain exactly 'id' and 'version'")),
+        () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("unbound schema")),
+        () -> "" + result.errors());
+  }
+
+  @Test
+  void refusesAPublishedDefinitionWithAFloatingOrMalformedReleasePin() throws Exception {
+    ObjectNode floating = standaloneCodedDoc(VC_CODED_ID, "1.0.0", BiboStatus.PUBLISHED.getValue());
+    ArrayNode values = (ArrayNode) floating.get("_valueConstraints").get("values");
+    ((ObjectNode) values.get(0)).put("version", "latest");
+    ((ObjectNode) values.get(2)).putObject("version").put("id", "2026-06").put("effectiveDate", "June 2026");
+    Path published = writeArchive("vc-floating.zip",
+        node(VC_CODED_ID, "value-constraint", "1.0.0", BiboStatus.PUBLISHED.getValue(), null), floating, arcs());
+
+    var result = ValueConstraintImportValidator.validateResourceArchives(List.of(published));
+
+    assertFalse(result.isValid());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("values[0].version must pin a release")),
+        () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("values[2].version.id must identify a release")),
+        () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("values[2].version.effectiveDate")),
+        () -> "" + result.errors());
+    assertTrue(result.restoreOrder().isEmpty(), "an invalid import has no restore order");
+  }
+
+  @Test
+  void acceptsADraftDefinitionWithFloatingSources() throws Exception {
+    ObjectNode draft = standaloneCodedDoc(VC_CODED_ID, "1.0.0", BiboStatus.DRAFT.getValue());
+    ArrayNode values = (ArrayNode) draft.get("_valueConstraints").get("values");
+    ((ObjectNode) values.get(0)).put("version", "latest");
+    ((ObjectNode) values.get(2)).remove("version");
+    Path archive = writeArchive("vc-draft-floating.zip",
+        node(VC_CODED_ID, "value-constraint", "1.0.0", BiboStatus.DRAFT.getValue(), null), draft, arcs());
+
+    var result = ValueConstraintImportValidator.validateResourceArchives(List.of(archive));
+
+    assertTrue(result.isValid(), () -> "unexpected errors: " + result.errors());
+  }
+
+  @Test
+  void refusesADraftOrNonIncreasingPredecessorAndMalformedProvenance() throws Exception {
+    ObjectNode predecessor = standaloneStringDoc(VC_STRING_ID, "1.1.0", BiboStatus.DRAFT.getValue(), null);
+    predecessor.put("pav:createdOn", "yesterday");
+    predecessor.put("pav:createdBy", "alice");
+    ObjectNode successor = standaloneStringDoc(VC_STRING_V2_ID, "1.0.9", BiboStatus.DRAFT.getValue(), VC_STRING_ID);
+    Path a1 = writeArchive("vc-pred.zip",
+        node(VC_STRING_ID, "value-constraint", "1.1.0", BiboStatus.DRAFT.getValue(), null), predecessor, arcs());
+    Path a2 = writeArchive("vc-succ.zip",
+        node(VC_STRING_V2_ID, "value-constraint", "1.0.9", BiboStatus.DRAFT.getValue(), VC_STRING_ID), successor,
+        arcs());
+
+    var result = ValueConstraintImportValidator.validateResourceArchives(List.of(a1, a2));
+
+    assertFalse(result.isValid());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("is not published (status 'bibo:draft')")),
+        () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("version '1.0.9' does not follow version '1.1.0'")),
+        () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("provenance 'pav:createdOn'")),
+        () -> "" + result.errors());
+    assertTrue(result.errors().stream().anyMatch(e -> e.contains("provenance 'pav:createdBy'")),
+        () -> "" + result.errors());
+  }
+
+  @Test
+  void ordersTheRestoreSoEachRevisionPrecedesItsSuccessorAndItsBoundFields() throws Exception {
+    Path folder = writeArchive("folder.zip", node(FOLDER_ID, "folder", null, null, null), null, arcs());
+    ObjectNode published = standaloneStringDoc(VC_STRING_ID, "1.2.2", BiboStatus.PUBLISHED.getValue(), null);
+    published.put("pav:createdOn", "2026-07-01T09:30:00-07:00");
+    published.put("pav:createdBy", USER_ID);
+    Path predecessor = writeArchive("vc-pub.zip",
+        node(VC_STRING_ID, "value-constraint", "1.2.2", BiboStatus.PUBLISHED.getValue(), null), published, arcs());
+    Path successor = writeArchive("vc-draft.zip",
+        node(VC_STRING_V2_ID, "value-constraint", "1.3.0", BiboStatus.DRAFT.getValue(), VC_STRING_ID),
+        standaloneStringDoc(VC_STRING_V2_ID, "1.3.0", BiboStatus.DRAFT.getValue(), VC_STRING_ID), arcs());
+    Path boundField = writeArchive("bound-field.zip",
+        node(FIELD_ID, "field", "1.0.0", BiboStatus.DRAFT.getValue(), null),
+        boundTextFieldDoc(FIELD_ID, VC_STRING_ID, "1.2.2"), arcs());
+
+    var result = ValueConstraintImportValidator.validateResourceArchives(
+        List.of(boundField, successor, predecessor, folder));
+
+    assertTrue(result.isValid(), () -> "unexpected errors: " + result.errors());
+    assertEquals(List.of(folder, predecessor, successor, boundField), result.restoreOrder());
+  }
+
+  private Path writeArchive(String name, JsonNode node, JsonNode content, JsonNode incomingArcs) throws IOException {
+    Path zipPath = tempDir.resolve(name);
+    Map<String, JsonNode> entries = new LinkedHashMap<>();
+    if (node != null) {
+      entries.put(ImportExportConstants.NODE_SUFFIX, node);
+    }
+    if (content != null) {
+      entries.put(ImportExportConstants.CONTENT_SUFFIX, content);
+    }
+    if (incomingArcs != null) {
+      entries.put(ImportExportConstants.INCOMING_SUFFIX, incomingArcs);
+    }
+    try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(zipPath))) {
+      for (Map.Entry<String, JsonNode> e : entries.entrySet()) {
+        out.putNextEntry(new ZipEntry(e.getKey()));
+        out.write(JsonMapper.STRICT_MAPPER.writeValueAsString(e.getValue()).getBytes(StandardCharsets.UTF_8));
+        out.closeEntry();
+      }
+    }
+    return zipPath;
+  }
+
+  private static ObjectNode node(String id, String resourceType, String version, String status, String previousVersion) {
+    ObjectNode n = JsonMapper.STRICT_MAPPER.createObjectNode();
+    n.put("@id", id);
+    n.put("resourceType", resourceType);
+    if (version != null) {
+      n.put("pav:version", version);
+    }
+    if (status != null) {
+      n.put("bibo:status", status);
+    }
+    if (previousVersion != null) {
+      n.putObject("pav:previousVersion").put("id", previousVersion);
+    }
+    return n;
+  }
+
+  private static ArrayNode arcs(ObjectNode... items) {
+    ArrayNode arr = JsonMapper.STRICT_MAPPER.createArrayNode();
+    for (ObjectNode item : items) {
+      arr.add(item);
+    }
+    return arr;
+  }
+
+  private static ObjectNode arc(String sourceId, String targetId, String label) {
+    return JsonMapper.STRICT_MAPPER.createObjectNode()
+        .put("sourceId", sourceId)
+        .put("targetId", targetId)
+        .put("label", label);
+  }
+
+  private static ObjectNode standaloneStringDoc(String id, String version, String status, String previousVersion) {
+    ObjectNode doc = JsonMapper.STRICT_MAPPER.createObjectNode();
+    doc.put("@id", id);
+    doc.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
+    doc.putObject("@context");
+    doc.put("schema:name", "Specimen identifier");
+    doc.put("schema:schemaVersion", "1.7.0");
+    doc.put("pav:version", version);
+    doc.put("bibo:status", status);
+    if (previousVersion != null) {
+      doc.put("pav:previousVersion", previousVersion);
+    }
+    ObjectNode vc = doc.putObject("_valueConstraints");
+    vc.put("datatype", "xsd:string");
+    vc.put("minLength", 6);
+    vc.put("maxLength", 16);
+    vc.put("regex", "^SP-[A-Z0-9]+$");
+    return doc;
+  }
+
+  private static ObjectNode standaloneNumericDoc(String id, String version, String status) {
+    ObjectNode doc = JsonMapper.STRICT_MAPPER.createObjectNode();
+    doc.put("@id", id);
+    doc.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
+    doc.putObject("@context");
+    doc.put("schema:name", "Percentage");
+    doc.put("schema:schemaVersion", "1.7.0");
+    doc.put("pav:version", version);
+    doc.put("bibo:status", status);
+    ObjectNode vc = doc.putObject("_valueConstraints");
+    vc.put("datatype", "xsd:decimal");
+    vc.put("unit", "%");
+    vc.put("minValue", 0);
+    vc.put("maxValue", 100);
+    vc.put("decimalPlaces", 1);
+    return doc;
+  }
+
+  private static ObjectNode standaloneCodedDoc(String id, String version, String status) {
+    ObjectNode doc = JsonMapper.STRICT_MAPPER.createObjectNode();
+    doc.put("@id", id);
+    doc.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
+    doc.putObject("@context");
+    doc.put("schema:name", "Epithelial cell types");
+    doc.put("schema:schemaVersion", "1.7.0");
+    doc.put("pav:version", version);
+    doc.put("bibo:status", status);
+    ObjectNode vc = doc.putObject("_valueConstraints");
+    vc.put("datatype", "iri");
+    ArrayNode values = vc.putArray("values");
+
+    ObjectNode branch = values.addObject();
+    branch.put("type", "branch");
+    branch.put("sourceAcronym", "CL");
+    branch.put("sourceName", "Cell Ontology");
+    branch.put("sourceSystem", "bioportal");
+    branch.put("termBaseIri", "http://purl.obolibrary.org/obo/CL_0000066");
+    branch.put("termBaseLabel", "epithelial cell");
+    branch.put("termMaxDepth", 0);
+    branch.putObject("version")
+        .put("id", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .put("effectiveDate", "2026-07-01")
+        .put("declaredVersion", "2026-07-01");
+
+    ObjectNode cls = values.addObject();
+    cls.put("type", "class");
+    cls.put("sourceAcronym", "CL");
+    cls.put("termIri", "http://purl.obolibrary.org/obo/CL_0000540");
+    cls.put("termType", "class");
+    cls.put("termLabel", "neuron");
+
+    ObjectNode ont = values.addObject();
+    ont.put("type", "ontology");
+    ont.put("sourceAcronym", "DOID");
+    ont.put("sourceName", "Human Disease Ontology");
+    ont.put("sourceUri", "https://data.bioontology.org/ontologies/DOID");
+    ont.set("version", doidPin());
+    ont.putArray("exclusions").add("http://purl.obolibrary.org/obo/DOID_4");
+
+    ObjectNode vs = values.addObject();
+    vs.put("type", "valueSet");
+    vs.put("sourceAcronym", "CADSR-VS");
+    vs.put("termBaseIri", "https://cadsr.example.org/vs/1");
+    vs.put("termBaseLabel", "Example Value Set");
+    vs.set("version", doidPin());
+    vs.putArray("exclusions").add("https://cadsr.example.org/term/9");
+    return doc;
+  }
+
+  private static ObjectNode doidPin() {
+    return JsonMapper.STRICT_MAPPER.createObjectNode()
+        .put("id", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        .put("effectiveDate", "2026-06-01")
+        .put("declaredVersion", "2026-06-01");
+  }
+
+  private static ObjectNode boundTextFieldDoc(String id, String vcId, String vcVersion) {
+    ObjectNode field = JsonMapper.STRICT_MAPPER.createObjectNode();
+    field.put("@id", id);
+    field.put("@type", CedarResourceType.AtType.FIELD);
+    field.put("schema:name", "Specimen ID at collection");
+    field.put("schema:schemaVersion", "1.7.0");
+    field.put("$schema", "http://json-schema.org/draft-04/schema#");
+    field.put("title", "Question");
+    field.put("schema:description", "An independently named question");
+    field.putObject("@context");
+    field.putObject("_ui").put("inputType", "textfield");
+    field.putObject("properties").putObject("@value").put("type", "string");
+    field.putObject("_valueConstraintRef").put("id", vcId).put("version", vcVersion);
+    ObjectNode vc = field.putObject("_valueConstraints");
+    vc.put("requiredValue", false);
+    vc.put("minLength", 6);
+    vc.put("maxLength", 16);
+    vc.put("regex", "^SP-[A-Z0-9]+$");
+    return field;
+  }
+
+  private static ObjectNode boundNumericFieldDoc(String vcId, String vcVersion) {
+    ObjectNode field = JsonMapper.STRICT_MAPPER.createObjectNode();
+    field.put("@type", CedarResourceType.AtType.FIELD);
+    field.put("schema:name", "Cell viability");
+    field.put("schema:schemaVersion", "1.7.0");
+    field.put("$schema", "http://json-schema.org/draft-04/schema#");
+    field.put("title", "Question");
+    field.put("schema:description", "An independently named question");
+    field.putObject("@context");
+    field.putObject("_ui").put("inputType", "numeric");
+    field.putObject("properties").putObject("@value").put("type", "string");
+    field.putObject("_valueConstraintRef").put("id", vcId).put("version", vcVersion);
+    ObjectNode vc = field.putObject("_valueConstraints");
+    vc.put("requiredValue", false);
+    vc.put("numberType", "xsd:decimal");
+    vc.put("unitOfMeasure", "%");
+    vc.put("minValue", 0);
+    vc.put("maxValue", 100);
+    vc.put("decimalPlace", 1);
+    return field;
+  }
+
+  private static ObjectNode boundCodedFieldDoc(String vcId, String vcVersion) {
+    ObjectNode field = JsonMapper.STRICT_MAPPER.createObjectNode();
+    field.put("@type", CedarResourceType.AtType.FIELD);
+    field.put("schema:name", "Cell type");
+    field.put("schema:schemaVersion", "1.7.0");
+    field.put("$schema", "http://json-schema.org/draft-04/schema#");
+    field.put("title", "Question");
+    field.put("schema:description", "An independently named question");
+    field.putObject("@context");
+    field.putObject("_ui").put("inputType", "textfield");
+    field.putObject("properties").putObject("@id").put("type", "string");
+    field.putObject("_valueConstraintRef").put("id", vcId).put("version", vcVersion);
+    ObjectNode vc = field.putObject("_valueConstraints");
+    vc.put("requiredValue", false);
+
+    ObjectNode branch = vc.putArray("branches").addObject();
+    branch.put("uri", "http://purl.obolibrary.org/obo/CL_0000066");
+    branch.put("source", "Cell Ontology");
+    branch.put("acronym", "CL");
+    branch.put("name", "epithelial cell");
+    branch.put("maxDepth", 0);
+    branch.put("sourceSystem", "bioportal");
+    branch.putObject("version")
+        .put("id", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .put("effectiveDate", "2026-07-01")
+        .put("declaredVersion", "2026-07-01");
+
+    ObjectNode cls = vc.putArray("classes").addObject();
+    cls.put("uri", "http://purl.obolibrary.org/obo/CL_0000540");
+    cls.put("source", "CL");
+    cls.put("prefLabel", "neuron");
+    cls.put("label", "neuron");
+    cls.put("type", "OntologyClass");
+
+    ObjectNode ont = vc.putArray("ontologies").addObject();
+    ont.put("uri", "https://data.bioontology.org/ontologies/DOID");
+    ont.put("acronym", "DOID");
+    ont.put("name", "Human Disease Ontology");
+    ont.set("version", doidPin());
+    ont.putArray("exclusions").add("http://purl.obolibrary.org/obo/DOID_4");
+
+    ObjectNode vs = vc.putArray("valueSets").addObject();
+    vs.put("uri", "https://cadsr.example.org/vs/1");
+    vs.put("vsCollection", "CADSR-VS");
+    vs.put("name", "Example Value Set");
+    vs.set("version", doidPin());
+    vs.putArray("exclusions").add("https://cadsr.example.org/term/9");
+    return field;
+  }
+}

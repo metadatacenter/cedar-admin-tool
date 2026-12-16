@@ -11,8 +11,11 @@ import org.apache.commons.io.filefilter.DirectoryFileFilter;
 import org.apache.commons.io.filefilter.FileFileFilter;
 import org.bson.BsonDocument;
 import org.bson.Document;
+import org.metadatacenter.admin.task.importexport.ImpexArtifactStores;
 import org.metadatacenter.admin.task.importexport.ImportExportConstants;
+import org.metadatacenter.admin.task.importexport.ValueConstraintImportValidator;
 import org.metadatacenter.bridge.CedarDataServices;
+import org.metadatacenter.cedar.util.dw.ArtifactIdIndexProbe;
 import org.metadatacenter.config.MongoConfig;
 import org.metadatacenter.exception.security.CedarAccessException;
 import org.metadatacenter.id.CedarUntypedResourceId;
@@ -25,12 +28,6 @@ import org.metadatacenter.server.AdminServiceSession;
 import org.metadatacenter.server.GraphServiceSession;
 import org.metadatacenter.server.neo4j.cypher.NodeProperty;
 import org.metadatacenter.server.security.model.user.CedarUser;
-import org.metadatacenter.server.service.*;
-import org.metadatacenter.server.service.mongodb.TemplateElementServiceMongoDB;
-import org.metadatacenter.server.service.mongodb.TemplateFieldServiceMongoDB;
-import org.metadatacenter.server.service.mongodb.TemplateInstanceServiceMongoDB;
-import org.metadatacenter.server.service.mongodb.TemplateServiceMongoDB;
-import org.metadatacenter.server.service.mongodb.ValueConstraintServiceMongoDB;
 import org.metadatacenter.util.json.JsonMapper;
 
 import java.io.File;
@@ -40,30 +37,20 @@ import java.io.InputStream;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.List;
-import java.util.Set;
 import java.util.function.Consumer;
-import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 public class ImpexImportAll extends AbstractNeo4JAccessTask {
 
   public static final String DEFAULT_SORT = "name";
 
-  private static final Set<CedarResourceType> IMPORTED_TYPES = EnumSet.of(CedarResourceType.FOLDER,
-      CedarResourceType.FIELD, CedarResourceType.ELEMENT, CedarResourceType.TEMPLATE, CedarResourceType.INSTANCE,
-      CedarResourceType.VALUE_CONSTRAINT);
-
   private GraphServiceSession neo4jGraphSession;
   private ObjectMapper prettyMapper;
   private List<CedarResourceType> resourceTypeList;
   private List<String> sortList;
-  private static TemplateFieldService<String, JsonNode> templateFieldService;
-  private static TemplateElementService<String, JsonNode> templateElementService;
-  private static TemplateService<String, JsonNode> templateService;
-  private static TemplateInstanceService<String, JsonNode> templateInstanceService;
-  private static ValueConstraintService<String, JsonNode> valueConstraintService;
+  /** The artifact store's services, every bound-schema write checked by the value-constraint reference guard. */
+  private ImpexArtifactStores stores;
 
 
   /** The archives whose document the import could not write; any fails the import. */
@@ -91,29 +78,96 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
 
     // The import acts throughout as the export's administrator, recognized by the configured API key, so it needs an
     // administrator neither in the graph it replaces nor in the one it builds.
-    CedarRequestContext administrator = exportedAdministrator(userImportPath);
+    CedarRequestContext administrator;
+    try {
+      administrator = exportedAdministrator(userImportPath);
+    } catch (IllegalStateException e) {
+      out.error(e.getMessage() + ". Nothing was changed.");
+      return -1;
+    }
     if (administrator == null) {
       out.error("The import holds no user with the configured administrator's API key. Nothing was changed.");
       return -1;
     }
 
-    // The import empties both stores before it reads an artifact's archive, so an archive it cannot complete would
-    // stop it with the installation half rebuilt. Every resource archive is therefore read first.
-    List<String> incomplete = new ArrayList<>();
-    processFolder(resourceImportPath, p -> {
-      String reason = whyIncomplete(p);
+    // The import empties both stores before it reads an artifact's archive, so every archive, standalone
+    // value constraint, predecessor chain, bound-field reference and effective rule snapshot is validated first.
+    List<Path> userArchives = collectArchives(userImportPath);
+    List<Path> groupArchives = collectArchives(groupImportPath);
+    List<Path> resourceArchives = collectArchives(resourceImportPath);
+
+    List<String> auxiliaryErrors = new ArrayList<>();
+    for (Path p : userArchives) {
+      String reason = ValueConstraintImportValidator.validateAuxiliaryArchive(p, true);
       if (reason != null) {
-        incomplete.add(p + ": " + reason);
+        auxiliaryErrors.add(reason);
       }
-    });
-    if (!incomplete.isEmpty()) {
-      incomplete.forEach(out::error);
-      out.error((incomplete.size() == 1 ? "1 resource archive cannot" : incomplete.size() + " resource archives cannot")
-          + " be imported. Nothing was changed.");
+    }
+    for (Path p : groupArchives) {
+      String reason = ValueConstraintImportValidator.validateAuxiliaryArchive(p, false);
+      if (reason != null) {
+        auxiliaryErrors.add(reason);
+      }
+    }
+
+    ValueConstraintImportValidator.ValidationResult validation =
+        ValueConstraintImportValidator.validateResourceArchives(resourceArchives);
+    if (!auxiliaryErrors.isEmpty() || !validation.isValid()) {
+      auxiliaryErrors.forEach(out::error);
+      validation.errors().forEach(out::error);
+      int resourceErrorCount = validation.errors().size();
+      if (resourceErrorCount > 0) {
+        out.error((resourceErrorCount == 1 ? "1 resource archive cannot" : resourceErrorCount + " resource archives cannot")
+            + " be imported. Nothing was changed.");
+      } else {
+        out.error((auxiliaryErrors.size() == 1 ? "1 user or group archive cannot"
+            : auxiliaryErrors.size() + " user or group archives cannot") + " be imported. Nothing was changed.");
+      }
       return -1;
     }
 
-    String mongoDatabaseName = cedarConfig.getArtifactServerConfig().getDatabaseName();
+    // Every collection is emptied before anything is written, so all five must be configured, even for an export
+    // made before value constraints existed. Opening the stores here also builds the reference guard before the
+    // wipe, so a store that cannot be opened refuses the import while both stores are intact.
+    MongoConfig artifactServerConfig = cedarConfig.getArtifactServerConfig();
+    String mongoDatabaseName = artifactServerConfig.getDatabaseName();
+    List<CedarResourceType> unconfigured = ImpexArtifactStores.unconfiguredTypes(artifactServerConfig);
+    if (!unconfigured.isEmpty()) {
+      out.error("The artifact store configuration names no MongoDB collection for "
+          + unconfigured.stream().map(CedarResourceType::getValue).toList() + ". Nothing was changed.");
+      return -1;
+    }
+    MongoClient mongoClientForDocuments = CedarDataServices.getInstance().getMongoClientFactoryForDocuments().getClient();
+    try {
+      stores = ImpexArtifactStores.open(mongoClientForDocuments, artifactServerConfig);
+    } catch (RuntimeException e) {
+      out.error("The artifact store cannot be opened for the restore. Nothing was changed.", e);
+      return -1;
+    }
+
+    if (validation.valueConstraintCount() > 0) {
+      String vcCollection = artifactServerConfig.getMongoCollectionName(CedarResourceType.VALUE_CONSTRAINT);
+      ArtifactIdIndexProbe.Status vcIndexStatus =
+          new ArtifactIdIndexProbe(mongoClientForDocuments, mongoDatabaseName, List.of(vcCollection)).inspect();
+      if (!vcIndexStatus.complete()) {
+        out.error("The value-constraint collection is not ready for import: " + vcIndexStatus.describe()
+            + " Run artifactServer-initDB first. Nothing was changed.");
+        return -1;
+      }
+    }
+
+    // Reading any predecessor exercises the same unique partial index the store requires on
+    // successor creation. The current contents of the collection are irrelevant to this check.
+    if (validation.predecessorForIndexCheck().isPresent()) {
+      try {
+        stores.valueConstraints().hasSuccessor(validation.predecessorForIndexCheck().orElseThrow());
+      } catch (IOException missingIndex) {
+        out.error("The value-constraint successor index is unavailable. Run artifactServer-initDB first. "
+            + "Nothing was changed.", missingIndex);
+        return -1;
+      }
+    }
+
     if (!confirmReplacement(importDir, mongoDatabaseName)) {
       return -1;
     }
@@ -131,35 +185,6 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
 
     sortList = new ArrayList<>();
     sortList.add(DEFAULT_SORT);
-
-    MongoClient mongoClientForDocuments = CedarDataServices.getInstance().getMongoClientFactoryForDocuments().getClient();
-
-    MongoConfig artifactServerConfig = cedarConfig.getArtifactServerConfig();
-
-    templateFieldService = new TemplateFieldServiceMongoDB(
-        mongoClientForDocuments,
-        artifactServerConfig.getDatabaseName(),
-        artifactServerConfig.getMongoCollectionName(CedarResourceType.FIELD));
-
-    templateElementService = new TemplateElementServiceMongoDB(
-        mongoClientForDocuments,
-        artifactServerConfig.getDatabaseName(),
-        artifactServerConfig.getMongoCollectionName(CedarResourceType.ELEMENT));
-
-    templateService = new TemplateServiceMongoDB(
-        mongoClientForDocuments,
-        artifactServerConfig.getDatabaseName(),
-        artifactServerConfig.getMongoCollectionName(CedarResourceType.TEMPLATE));
-
-    templateInstanceService = new TemplateInstanceServiceMongoDB(
-        mongoClientForDocuments,
-        artifactServerConfig.getDatabaseName(),
-        artifactServerConfig.getMongoCollectionName(CedarResourceType.INSTANCE));
-
-    valueConstraintService = new ValueConstraintServiceMongoDB(
-        mongoClientForDocuments,
-        artifactServerConfig.getDatabaseName(),
-        artifactServerConfig.getMongoCollectionName(CedarResourceType.VALUE_CONSTRAINT));
 
     linkedDataUtil = cedarConfig.getLinkedDataUtil();
     documentsNotWritten = new ArrayList<>();
@@ -182,8 +207,11 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
     out.info("Importing groups");
     processFolder(groupImportPath, this::importGroup);
 
+    // The guarded stores accept a bound field, element or template only once the exact revision it references is
+    // stored, so the resources are written in the validated order: value constraints, each after its
+    // predecessor, before the schema artifacts that reference them.
     out.info("Importing resources");
-    processFolder(resourceImportPath, this::importResource);
+    validation.restoreOrder().forEach(this::importResource);
 
     // An arc joins two nodes, either of which an archive read later may hold, so the arcs wait for every node.
     out.info("Importing arcs");
@@ -203,7 +231,30 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
           + " not written to the artifact store, so their artifacts cannot be opened: " + documentsNotWritten);
       return -1;
     }
+    reportRestoreSummary(userArchives.size(), groupArchives.size(), validation);
     return 0;
+  }
+
+  private void reportRestoreSummary(int userCount, int groupCount,
+                                    ValueConstraintImportValidator.ValidationResult validation) {
+    var counts = validation.resourceCounts();
+    out.info("Restored " + userCount + " users, " + groupCount + " groups, "
+        + counts.getOrDefault(CedarResourceType.FOLDER, 0) + " folders, "
+        + counts.getOrDefault(CedarResourceType.FIELD, 0) + " fields, "
+        + counts.getOrDefault(CedarResourceType.ELEMENT, 0) + " elements, "
+        + counts.getOrDefault(CedarResourceType.TEMPLATE, 0) + " templates, "
+        + counts.getOrDefault(CedarResourceType.INSTANCE, 0) + " instances, and "
+        + validation.valueConstraintCount() + " value constraints ("
+        + validation.boundFieldCount() + " bound fields verified).");
+    out.info("Not restored by impex-importAll: categories and category attachments, OpenSearch index "
+        + "(run search-regenerateIndex), Keycloak accounts/credentials, MongoDB/Neo4j indexes and constraints "
+        + "(run artifactServer-initDB / graphDb-createIndices), and external terminology server releases.");
+  }
+
+  private List<Path> collectArchives(Path rootFolder) {
+    List<Path> archives = new ArrayList<>();
+    processFolder(rootFolder, archives::add);
+    return archives;
   }
 
   protected boolean confirmReplacement(String importDir, String mongoDatabaseName) {
@@ -212,20 +263,11 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
   }
 
   private void deleteAllMongoData() {
-    String mongoDatabaseNameForDocuments = cedarConfig.getArtifactServerConfig().getDatabaseName();
+    MongoConfig store = cedarConfig.getArtifactServerConfig();
     MongoClient mongoClientForDocuments = CedarDataServices.getInstance().getMongoClientFactoryForDocuments().getClient();
-
-    String templateFieldsCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.FIELD.getValue());
-    String templateElementsCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.ELEMENT.getValue());
-    String templateInstancesCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.INSTANCE.getValue());
-    String templatesCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.TEMPLATE.getValue());
-    String valueConstraintsCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.VALUE_CONSTRAINT.getValue());
-
-    emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, templateFieldsCollectionName);
-    emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, templateElementsCollectionName);
-    emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, templateInstancesCollectionName);
-    emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, templatesCollectionName);
-    emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, valueConstraintsCollectionName);
+    for (CedarResourceType type : ImpexArtifactStores.DOCUMENT_TYPES) {
+      emptyCollection(mongoClientForDocuments, store.getDatabaseName(), store.getMongoCollectionName(type));
+    }
   }
 
   protected void emptyCollection(MongoClient client, String databaseName, String collectionName) {
@@ -272,38 +314,6 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
     return null;
   }
 
-  /**
-   * Why the import could not complete a resource archive, or null when it can. The archive must hold a graph node
-   * of a type the import creates and, unless the node is a folder, the artifact's document. An export writes an
-   * artifact whose document is missing from the artifact store with JSON null in its place.
-   */
-  private static String whyIncomplete(Path archive) {
-    try (ZipFile zip = new ZipFile(archive.toFile())) {
-      JsonNode node = archivedPart(zip, ImportExportConstants.NODE_SUFFIX);
-      CedarResourceType type = node == null ? null :
-          CedarResourceType.forValue(node.path(NodeProperty.Label.RESOURCE_TYPE).asText());
-      if (type == null || !IMPORTED_TYPES.contains(type)) {
-        return "it holds no graph node of a folder, field, element, template, instance or value-constraint";
-      }
-      if (type != CedarResourceType.FOLDER && !(archivedPart(zip, ImportExportConstants.CONTENT_SUFFIX) instanceof ObjectNode)) {
-        return "it holds no document for its " + type.getValue();
-      }
-      return null;
-    } catch (IOException e) {
-      return "it cannot be read (" + e.getMessage() + ")";
-    }
-  }
-
-  private static JsonNode archivedPart(ZipFile zip, String name) throws IOException {
-    ZipEntry entry = zip.getEntry(name);
-    if (entry == null) {
-      return null;
-    }
-    try (InputStream in = zip.getInputStream(entry)) {
-      return JsonMapper.STRICT_MAPPER.readTree(in);
-    }
-  }
-
   private void importUser(Path p) {
     System.out.println("Import user:" + p);
     neo4jGraphSession.createUser(getArchivedFile(p, ImportExportConstants.NODE_SUFFIX));
@@ -314,9 +324,13 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
     List<CedarUser> administrators = new ArrayList<>();
     processFolder(userImportPath, p -> {
       try {
-        CedarUser user = JsonMapper.TOLERANT_MAPPER.treeToValue(
-            getArchivedFile(p, ImportExportConstants.CONTENT_SUFFIX), CedarUser.class);
-        if (user.getApiKeys().stream().anyMatch(key -> adminApiKey.equals(key.getKey()))) {
+        JsonNode content = getArchivedFile(p, ImportExportConstants.CONTENT_SUFFIX);
+        if (content == null || !content.isObject()) {
+          return;
+        }
+        CedarUser user = JsonMapper.TOLERANT_MAPPER.treeToValue(content, CedarUser.class);
+        if (user != null && user.getApiKeys() != null
+            && user.getApiKeys().stream().anyMatch(key -> adminApiKey.equals(key.getKey()))) {
           administrators.add(user);
         }
       } catch (JsonProcessingException e) {
@@ -382,15 +396,15 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
     try {
       System.out.println("Import " + type + ":" + p);
       if (type == CedarResourceType.FIELD) {
-        templateFieldService.createTemplateField(content);
+        stores.fields().createTemplateField(content);
       } else if (type == CedarResourceType.ELEMENT) {
-        templateElementService.createTemplateElement(content);
+        stores.elements().createTemplateElement(content);
       } else if (type == CedarResourceType.TEMPLATE) {
-        templateService.createTemplate(content);
+        stores.templates().createTemplate(content);
       } else if (type == CedarResourceType.INSTANCE) {
-        templateInstanceService.createTemplateInstance(content);
+        stores.instances().createTemplateInstance(content);
       } else if (type == CedarResourceType.VALUE_CONSTRAINT) {
-        valueConstraintService.createValueConstraintWithRevision(content);
+        stores.valueConstraints().createValueConstraintWithRevision(content);
       } else {
         out.error("Unknown artifact type " + type + " in " + p);
         documentsNotWritten.add(p.toString());
@@ -402,11 +416,17 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
   }
 
   private void createArcs(JsonNode incomingArcs) {
+    if (incomingArcs == null || !incomingArcs.isArray()) {
+      return;
+    }
     for (final JsonNode arc : incomingArcs) {
       String sourceId = arc.get("sourceId").textValue();
       String targetId = arc.get("targetId").textValue();
       String label = arc.get("label").textValue();
-      neo4jGraphSession.createArc(CedarUntypedResourceId.build(sourceId), RelationLabel.forValue(label), CedarUntypedResourceId.build(targetId));
+      RelationLabel relationLabel = RelationLabel.forValue(label);
+      if (relationLabel != null) {
+        neo4jGraphSession.createArc(CedarUntypedResourceId.build(sourceId), relationLabel, CedarUntypedResourceId.build(targetId));
+      }
     }
   }
 

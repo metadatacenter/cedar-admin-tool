@@ -140,6 +140,9 @@ class ImpexExportAllTest {
         "the archive should hold the value constraint's document as the artifact store has it");
     assertEquals(valueConstraintId, vcParts.get(ImportExportConstants.NODE_SUFFIX).get("@id").asText());
     assertEquals("Export Value Constraint", vcParts.get(ImportExportConstants.NODE_SUFFIX).get("schema:name").asText());
+    assertEquals("1.7.0", vcParts.get(ImportExportConstants.CONTENT_SUFFIX).get("schema:schemaVersion").asText());
+    assertEquals("xsd:string",
+        vcParts.get(ImportExportConstants.CONTENT_SUFFIX).path("_valueConstraints").path("datatype").asText());
     assertTrue(vcArchive.toString().contains("/" + folderUuid + "/"),
         "the value constraint should be exported under its folder: " + vcArchive);
   }
@@ -237,8 +240,14 @@ class ImpexExportAllTest {
     document.put("@id", id);
     document.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
     document.put("schema:name", name);
+    document.put("schema:schemaVersion", "1.7.0");
     document.put("pav:version", "1.0.0");
     document.put("bibo:status", "bibo:draft");
+    ObjectNode constraints = document.putObject("_valueConstraints");
+    constraints.put("datatype", "xsd:string");
+    constraints.put("minLength", 6);
+    constraints.put("maxLength", 16);
+    constraints.put("regex", "^SP-[A-Z0-9]+$");
     return document;
   }
 
