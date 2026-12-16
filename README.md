@@ -11,7 +11,9 @@ Keep definition and binding writes disabled during the upgrade. Back up both sto
 
 1. Check that the new configuration maps `value-constraint` to its own MongoDB collection
    (`value-constraints`). Run `cedarat artifactServer-initDB` to check all five collections and
-   add missing unique `@id` indexes. Investigate duplicates or incompatible indexes before retrying.
+   add missing unique `@id` indexes. A partial unique index on `pav:previousVersion` in the value
+   constraint collection prevents two drafts from claiming one predecessor. Initial drafts have no
+   predecessor. Resolve duplicate links and incompatible indexes before retrying.
 2. Run `cedarat userProfile-upgradeValueConstraintPermissions` to count eligible accounts.
    Add `--apply` to grant each existing template creator the value constraint permissions
    corresponding to their current field permissions. Repeat the report to verify zero pending

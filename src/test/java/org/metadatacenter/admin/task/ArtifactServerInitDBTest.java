@@ -72,6 +72,18 @@ class ArtifactServerInitDBTest {
     assertEquals(0, task.execute());
     assertEquals(0, task.execute(), "running the task again should change nothing");
 
+    var definitions = database.getCollection(task.valueConstraintsCollectionName);
+    String predecessor = "https://repo.metadatacenter.orgx/value-constraints/previous";
+    try {
+      definitions.insertOne(new Document("@id", "first").append("pav:previousVersion", predecessor));
+      MongoWriteException conflict = assertThrows(MongoWriteException.class, () ->
+          definitions.insertOne(new Document("@id", "second").append("pav:previousVersion", predecessor)));
+      assertEquals(11000, conflict.getError().getCode());
+      definitions.insertOne(new Document("@id", "independent"));
+    } finally {
+      definitions.deleteMany(new Document("@id", new Document("$in", List.of("first", "second", "independent"))));
+    }
+
     for (String name : collections) {
       MongoCollection<Document> collection = database.getCollection(name);
       Document index = collection.listIndexes().into(new ArrayList<>()).stream()

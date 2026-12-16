@@ -77,6 +77,10 @@ public class ArtifactServerInitDB extends AbstractCedarAdminTask {
       createUniqueIndex(mongoClientForDocuments, collectionName, LinkedData.ID);
     }
 
+    // One successor per predecessor. Initial drafts have no predecessor and remain independent.
+    database.getCollection(valueConstraintsCollectionName).createIndex(new Document(PREDECESSOR, 1),
+        new IndexOptions().unique(true).partialFilterExpression(HAS_PREDECESSOR));
+
     ArtifactIdIndexProbe.Status status = probe.inspect();
     if (!status.complete()) {
       out.error(status.describe());
@@ -109,14 +113,26 @@ public class ArtifactServerInitDB extends AbstractCedarAdminTask {
     return violations;
   }
 
+  private static final String PREDECESSOR = "pav:previousVersion";
+  private static final Document HAS_PREDECESSOR = new Document(PREDECESSOR, new Document("$type", "string"));
+
   private List<String> storeViolations(MongoDatabase database, List<String> collections) {
     List<String> violations = new ArrayList<>();
     for (String collectionName : collections) {
       MongoCollection<Document> collection = database.getCollection(collectionName);
+      boolean definitions = collectionName.equals(valueConstraintsCollectionName);
+      boolean hasSuccessorIndex = false;
       boolean hasUniqueIdIndex = false;
       boolean hasNonUniqueIdIndex = false;
       for (Document index : collection.listIndexes().into(new ArrayList<>())) {
         Document key = index.get("key", Document.class);
+        if (definitions && new Document(PREDECESSOR, 1).equals(key)) {
+          if (index.getBoolean("unique", false) && HAS_PREDECESSOR.equals(index.get("partialFilterExpression"))) {
+            hasSuccessorIndex = true;
+          } else {
+            violations.add("Review the incompatible successor index on " + collectionName + "." + PREDECESSOR + ".");
+          }
+        }
         if (key != null && key.size() == 1 && key.get(LinkedData.ID) instanceof Number direction
             && Math.abs(direction.doubleValue()) == 1) {
           if (index.containsKey("partialFilterExpression")) {
@@ -132,6 +148,13 @@ public class ArtifactServerInitDB extends AbstractCedarAdminTask {
                 + ". Review it before retrying.");
           }
         }
+      }
+      if (definitions && !hasSuccessorIndex && collection.aggregate(List.of(
+          new Document("$match", HAS_PREDECESSOR),
+          new Document("$group", new Document("_id", "$" + PREDECESSOR).append("count", new Document("$sum", 1))),
+          new Document("$match", new Document("count", new Document("$gt", 1))),
+          new Document("$limit", 1))).first() != null) {
+        violations.add("Multiple value constraints have the same predecessor. Reconcile the version chain first.");
       }
       if (!hasUniqueIdIndex && !hasNonUniqueIdIndex) {
         List<Document> duplicates = collection.aggregate(List.of(
