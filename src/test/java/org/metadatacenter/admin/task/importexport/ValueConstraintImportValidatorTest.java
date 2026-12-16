@@ -158,6 +158,33 @@ class ValueConstraintImportValidatorTest {
   }
 
   @Test
+  void aNewPublishedValueSetPinCannotReplaceTheOneOnAnOlderBoundField() throws Exception {
+    String status = BiboStatus.PUBLISHED.getValue();
+    String nextId = "https://repo.metadatacenter.org/value-constraints/10000000-0000-4000-8000-000000000099";
+    Path original = writeArchive("original.zip", node(VC_CODED_ID, "value-constraint", "1.0.0", status, null),
+        standaloneCodedDoc(VC_CODED_ID, "1.0.0", status), arcs());
+    ObjectNode next = standaloneCodedDoc(nextId, "2.0.0", status);
+    next.put("pav:previousVersion", VC_CODED_ID);
+    String newPin = "c".repeat(64);
+    ((ObjectNode) next.at("/_valueConstraints/values/3/version")).put("id", newPin);
+    Path successor = writeArchive("next.zip", node(nextId, "value-constraint", "2.0.0", status, VC_CODED_ID),
+        next, arcs());
+    ObjectNode field = boundCodedFieldDoc(VC_CODED_ID, "1.0.0");
+    ObjectNode graph = node(FIELD_ID, "field", "1.0.0", BiboStatus.DRAFT.getValue(), null);
+    Path pinned = writeArchive("pinned.zip", graph, field, arcs());
+    var valid = ValueConstraintImportValidator.validateResourceArchives(List.of(successor, pinned, original));
+    assertTrue(valid.isValid(), () -> "" + valid.errors());
+    assertEquals(2, valid.valueConstraintCount());
+    assertEquals(1, valid.boundFieldCount());
+
+    ((ObjectNode) field.at("/_valueConstraints/valueSets/0/version")).put("id", newPin);
+    Path drifted = writeArchive("drifted.zip", graph, field, arcs());
+    var refused = ValueConstraintImportValidator.validateResourceArchives(List.of(original, successor, drifted));
+    assertTrue(refused.errors().stream().anyMatch(e -> e.contains("bound controlled-term field effective rules")),
+        () -> "" + refused.errors());
+  }
+
+  @Test
   void refusesTamperedEffectiveRulesAndIncompatibleFieldKinds() throws Exception {
     Path strVc = writeArchive("vc-str.zip",
         node(VC_STRING_ID, "value-constraint", "1.2.2", BiboStatus.PUBLISHED.getValue(), null),

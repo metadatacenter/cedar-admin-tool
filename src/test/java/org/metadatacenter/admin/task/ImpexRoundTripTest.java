@@ -16,6 +16,7 @@ import org.metadatacenter.config.CedarConfig;
 import org.metadatacenter.config.environment.CedarEnvironmentVariableProvider;
 import org.metadatacenter.id.CedarFolderId;
 import org.metadatacenter.id.CedarTemplateId;
+import org.metadatacenter.id.CedarTemplateInstanceId;
 import org.metadatacenter.id.CedarUntypedArtifactId;
 import org.metadatacenter.id.CedarUntypedSchemaArtifactId;
 import org.metadatacenter.id.CedarValueConstraintId;
@@ -32,6 +33,10 @@ import org.metadatacenter.model.folderserver.basic.FolderServerValueConstraint;
 import org.metadatacenter.rest.context.CedarRequestContext;
 import org.metadatacenter.rest.context.CedarRequestContextFactory;
 import org.metadatacenter.server.FolderServiceSession;
+import org.metadatacenter.server.security.model.permission.resource.ResourcePermissionUser;
+import org.metadatacenter.server.security.model.permission.resource.ResourcePermissionUserPermissionPair;
+import org.metadatacenter.server.security.model.permission.resource.ResourcePermissionsRequest;
+import org.metadatacenter.server.security.model.permission.resource.ResourceRole;
 import org.metadatacenter.server.service.mongodb.TemplateElementServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateFieldServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateInstanceServiceMongoDB;
@@ -63,6 +68,7 @@ import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -137,12 +143,39 @@ class ImpexRoundTripTest {
         valueConstraintDocument(valueConstraintId, "Round Trip Value Constraint", "1.2.2", "bibo:published", null));
     valueConstraints.createValueConstraintWithRevision(
         valueConstraintDocument(successorVcId, "Round Trip Value Constraint Draft", "1.3.0", "bibo:draft", valueConstraintId));
-    fields.createTemplateField(document(fieldId, "Round Trip Field"));
+    // Legacy value sets have no standalone reference or version pin. Restore must leave them that way.
+    ObjectNode legacy = document(fieldId, "Round Trip Field");
+    legacy.put("@type", CedarResourceType.AtType.FIELD);
+    legacy.put("schema:schemaVersion", "1.6.0");
+    legacy.putObject("_ui").put("inputType", "textfield");
+    legacy.putObject("properties").putObject("@id").put("type", "string");
+    legacy.putObject("_valueConstraints").putArray("valueSets").addObject()
+        .put("vsCollection", "CADSR-VS").put("uri", "https://cadsr.example.org/vs/1")
+        .put("name", "Example Value Set").put("numTerms", 2);
+    fields.createTemplateField(legacy.deepCopy());
     fields.createTemplateField(boundTextFieldDocument(boundFieldId, "Round Trip Bound Field", valueConstraintId, "1.2.2"));
     elements.createTemplateElement(document(elementId, "Round Trip Element"));
     templates.createTemplate(document(earlierId, "Round Trip Template, Earlier"));
-    templates.createTemplate(document(templateId, "Round Trip Template"));
-    instances.createTemplateInstance(document(instanceId, "Round Trip Instance"));
+    ObjectNode schema = document(templateId, "Round Trip Template");
+    schema.putObject("properties").set("Indicator", legacy.deepCopy());
+    templates.createTemplate(schema);
+    ObjectNode answer = document(instanceId, "Round Trip Instance");
+    answer.put("schema:isBasedOn", templateId);
+    answer.putObject("Indicator").put("@id", "https://cadsr.example.org/term/1").put("rdfs:label", "Yes");
+    instances.createTemplateInstance(answer.deepCopy());
+
+    var vc = CedarValueConstraintId.build(valueConstraintId);
+    var owner = CedarDataServices.getInstance().getResourcePermissionServiceSession(user1);
+    var user2 = TestAuthUtil.getTestUser2(cedarConfig);
+    var viewer = CedarDataServices.getInstance().getResourcePermissionServiceSession(
+        CedarRequestContextFactory.fromUser(user2));
+    var acl = new ResourcePermissionsRequest();
+    acl.setOwner(new ResourcePermissionUser(TestAuthUtil.getTestUser1(cedarConfig).getId()));
+    acl.getUserPermissions().add(new ResourcePermissionUserPermissionPair(
+        new ResourcePermissionUser(user2.getId()), ResourceRole.VIEWER));
+    assertFalse(owner.updateResourcePermissions(vc, acl).isError());
+    assertEquals(ResourceRole.VIEWER, viewer.getResourceAuthority(vc).role());
+    var exportedCounts = documentCounts();
     CedarDataServices.getInstance().getGroupServiceSession(user1).createGroup("Round Trippers", "A group to keep");
 
     Path exportDir = Path.of(cedarConfig.getImportExportConfig().getExportDir());
@@ -158,6 +191,12 @@ class ImpexRoundTripTest {
     // The installation changes between the export and the import, so an import that restores nothing, or that keeps
     // what the export does not hold, leaves a difference: the template loses its node and document, and a folder and
     // an instance document the export never saw are added.
+    acl.getUserPermissions().clear();
+    assertFalse(owner.updateResourcePermissions(vc, acl).isError());
+    assertNull(viewer.getResourceAuthority(vc).role());
+    // Remove the dependent answer first. Restore must bring back both its node and coded value.
+    assertTrue(folders.deleteResourceById(CedarTemplateInstanceId.build(instanceId)));
+    instances.deleteTemplateInstance(instanceId);
     assertTrue(folders.deleteResourceById(CedarTemplateId.build(templateId)), "the template's node is deleted");
     templates.deleteTemplate(templateId);
     FolderServerFolder stray = new FolderServerFolder();
@@ -193,6 +232,17 @@ class ImpexRoundTripTest {
     assertTrue(imported.printed().contains("Restored ") && imported.printed().contains("bound fields verified"),
         imported.printed());
     assertTrue(imported.printed().contains("Not restored by impex-importAll:"), imported.printed());
+    assertEquals(exportedCounts, documentCounts(), "every collection returns to its exported size");
+    assertEquals(ResourceRole.VIEWER, viewer.getResourceAuthority(vc).role());
+    var materialized = owner.getResourceMaterializedPermission(vc);
+    assertNotNull(materialized);
+    assertEquals(ResourceRole.VIEWER, materialized.getUserRoles().get(user2.getId()));
+    assertNull(viewer.getResourceAuthority(CedarValueConstraintId.build(successorVcId)).role());
+    JsonNode restoredLegacy = fields.findTemplateField(fieldId);
+    assertEquals(legacy.get("_valueConstraints"), restoredLegacy.get("_valueConstraints"));
+    assertNull(restoredLegacy.get("_valueConstraintRef"));
+    assertNotNull(folders.findArtifactById(CedarTemplateInstanceId.build(instanceId)));
+    assertEquals(answer.get("Indicator"), instances.findTemplateInstance(instanceId).get("Indicator"));
     assertNotNull(templates.findTemplate(templateId), "the import restores the template's document");
     assertNotNull(folders.findArtifactById(CedarTemplateId.build(templateId)), "the import restores the template's node");
     assertNotNull(valueConstraints.findValueConstraint(valueConstraintId),
@@ -478,6 +528,18 @@ class ImpexRoundTripTest {
     }, AbstractCedarAdminTask.CONFIRM);
   }
 
+  private static Map<CedarResourceType, Long> documentCounts() {
+    var config = cedarConfig.getArtifactServerConfig();
+    var db = CedarDataServices.getInstance().getMongoClientFactoryForDocuments().getClient()
+        .getDatabase(config.getDatabaseName());
+    Map<CedarResourceType, Long> counts = new java.util.EnumMap<>(CedarResourceType.class);
+    for (var type : List.of(CedarResourceType.FIELD, CedarResourceType.ELEMENT, CedarResourceType.TEMPLATE,
+        CedarResourceType.INSTANCE, CedarResourceType.VALUE_CONSTRAINT)) {
+      counts.put(type, db.getCollection(config.getMongoCollectionName(type)).countDocuments());
+    }
+    return counts;
+  }
+
   private static void export() throws Exception {
     FileUtils.deleteDirectory(Path.of(cedarConfig.getImportExportConfig().getExportDir()).toFile());
     ImpexExportAll export = new ImpexExportAll();
@@ -589,7 +651,7 @@ class ImpexRoundTripTest {
     return folders.createResourceAsChildOfId(instance, parent).getId();
   }
 
-  private static JsonNode document(String id, String name) {
+  private static ObjectNode document(String id, String name) {
     ObjectNode document = JsonMapper.STRICT_MAPPER.createObjectNode();
     document.put("@id", id);
     document.put("schema:name", name);

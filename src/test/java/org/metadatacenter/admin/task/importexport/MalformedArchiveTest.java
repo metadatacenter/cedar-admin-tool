@@ -88,6 +88,19 @@ class MalformedArchiveTest {
     assertRefused(ValueConstraintImportValidator.validateResourceArchives(List.of(archive)), archive, expected);
   }
 
+  @Test
+  void incompleteExportNamesEveryMissingBodyAndCannotScheduleEvenTheValidRevision() throws IOException {
+    Path valid = archive("valid.zip", node(VC_ID, "1.0.0", PUBLISHED, null),
+        stringDoc(VC_ID, "1.0.0", PUBLISHED, null));
+    Path missing = zip("missing.zip", entries(write(node(VC_NEXT_ID, "1.1.0", DRAFT, VC_ID)), null, "[]"));
+    Path empty = zip("empty.zip", entries(q("{'resourceType':'instance'}"), "null", "[]"));
+    ValidationResult result = ValueConstraintImportValidator.validateResourceArchives(List.of(missing, valid, empty));
+    assertRefused(result, missing, "it holds no document for its value-constraint");
+    assertRefused(result, empty, "it holds no document for its instance");
+    assertEquals(2, result.errors().size());
+    assertEquals(List.of(valid), ValueConstraintImportValidator.validateResourceArchives(List.of(valid)).restoreOrder());
+  }
+
   static Stream<Arguments> corruptAuxiliaryArchives() {
     String user = q("{'@id':'" + USER_ID + "'}");
     return Stream.of(
