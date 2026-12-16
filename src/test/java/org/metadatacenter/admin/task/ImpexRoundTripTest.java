@@ -488,8 +488,8 @@ class ImpexRoundTripTest {
     assertEquals(0, (int) Console.run(export::execute).result());
   }
 
-  /** Each archive's parts, by its path within the export; arcs are compared as a set, as their order is not kept. */
-  private static Map<String, Map<String, JsonNode>> read(Path dir) throws Exception {
+  /** Compare all archive parts by their actual identities, including category provenance. */
+  static Map<String, Map<String, JsonNode>> read(Path dir) throws Exception {
     Map<String, Map<String, JsonNode>> archives = new TreeMap<>();
     List<Path> zips;
     try (Stream<Path> files = Files.walk(dir)) {

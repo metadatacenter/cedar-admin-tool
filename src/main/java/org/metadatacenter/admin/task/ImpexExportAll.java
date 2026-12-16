@@ -3,10 +3,12 @@ package org.metadatacenter.admin.task;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mongodb.client.MongoClient;
 import org.metadatacenter.admin.task.importexport.ImportExportConstants;
 import org.metadatacenter.bridge.CedarDataServices;
 import org.metadatacenter.config.MongoConfig;
+import org.metadatacenter.id.CedarCategoryId;
 import org.metadatacenter.id.CedarFolderId;
 import org.metadatacenter.id.CedarGroupId;
 import org.metadatacenter.id.CedarResourceId;
@@ -14,9 +16,12 @@ import org.metadatacenter.id.CedarUserId;
 import org.metadatacenter.model.CedarResourceType;
 import org.metadatacenter.model.folderserver.FolderServerArc;
 import org.metadatacenter.model.folderserver.basic.FileSystemResource;
+import org.metadatacenter.model.folderserver.basic.FolderServerCategory;
 import org.metadatacenter.model.folderserver.basic.FolderServerFolder;
 import org.metadatacenter.model.folderserver.basic.FolderServerGroup;
 import org.metadatacenter.model.folderserver.basic.FolderServerUser;
+import org.metadatacenter.rest.context.CedarRequestContextFactory;
+import org.metadatacenter.server.CategoryServiceSession;
 import org.metadatacenter.server.FolderServiceSession;
 import org.metadatacenter.server.GraphServiceSession;
 import org.metadatacenter.server.GroupServiceSession;
@@ -35,6 +40,7 @@ import org.metadatacenter.util.json.JsonMapper;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -66,10 +72,13 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
   private static UserService userService;
   private int artifactsWithoutDocument;
   private Map<CedarResourceType, Integer> exportedCounts;
+  private static final int CATEGORY_PAGE_SIZE = 1000;
+  private CategoryServiceSession neo4jCategorySession;
+  private int exportedCategories;
 
 
   public ImpexExportAll() {
-    description.add("Exports folders, resources, users and groups  into a directory structure");
+    description.add("Exports users, groups, categories, folders and resources into a directory structure");
     description.add("The export is executed using the cedar-admin user");
     description.add("The export target is the $CEDAR_HOME/export folder");
   }
@@ -136,6 +145,8 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
     neo4jUserSession = createCedarUserSession(cedarConfig);
     neo4jGroupSession = createCedarGroupSession(cedarConfig);
     neo4jGraphSession = createCedarGraphSession(cedarConfig);
+    neo4jCategorySession = CedarDataServices.getInstance().getCategoryServiceSession(
+        CedarRequestContextFactory.fromAdminUser(cedarConfig, getNeoUserService()));
 
     linkedDataUtil = cedarConfig.getLinkedDataUtil();
 
@@ -143,12 +154,19 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
     archivesNotWritten = 0;
     out.info("Exporting users");
     Path exportPath = Paths.get(exportDir);
+    // An interrupted or partial export must never pass for a complete older backup.
+    exportedCategories = 0;
+    writeManifest(exportPath, false);
+    if (archivesNotWritten > 0) return -1;
     Path userExportPath = exportPath.resolve("users");
     serializeUsers(userExportPath);
 
     out.info("Exporting groups");
     Path groupExportPath = exportPath.resolve("groups");
     serializeGroups(groupExportPath);
+
+    out.info("Exporting categories");
+    boolean categoriesComplete = serializeCategories(exportPath.resolve(ImportExportConstants.CATEGORIES_DIR));
 
     String rootPath = neo4jFolderSession.getRootPath();
     FolderServerFolder rootFolder = neo4jFolderSession.findFolderByPath(rootPath);
@@ -171,7 +189,11 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
           + " not written, so the export is incomplete.");
       return -1;
     }
+    if (!categoriesComplete) return -1;
+    writeManifest(exportPath, true);
+    if (archivesNotWritten > 0) return -1;
     out.info("Exported "
+        + exportedCategories + " categories, "
         + exportedCounts.getOrDefault(CedarResourceType.FOLDER, 0) + " folders, "
         + exportedCounts.getOrDefault(CedarResourceType.FIELD, 0) + " fields, "
         + exportedCounts.getOrDefault(CedarResourceType.ELEMENT, 0) + " elements, "
@@ -335,16 +357,81 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
     createZippedContent(wrapperDir, uuid, contents);
   }
 
-  private void createZippedContent(Path wrapperDir, String uuid, Map<String, Object> contents) {
+  /**
+   * Writes one archive per category, with its graph node and the arcs that end at it: from its parent, its owner and
+   * the users and groups it is shared with. An artifact's assignment to a category is an arc that ends at the
+   * artifact, so the artifact's own archive holds it. Returns whether every category was read.
+   */
+  private boolean serializeCategories(Path path) {
+    path.toFile().mkdirs();
+    List<FolderServerCategory> categories = new ArrayList<>();
+    try {
+      long count = neo4jCategorySession.getCategoryCount();
+      List<FolderServerCategory> page;
+      do {
+        page = neo4jCategorySession.getAllCategories(CATEGORY_PAGE_SIZE, categories.size());
+        categories.addAll(page);
+      } while (page.size() == CATEGORY_PAGE_SIZE && categories.size() < count);
+      if (categories.size() != count || neo4jCategorySession.getCategoryCount() != count
+          || categories.stream().map(FolderServerCategory::getId).distinct().count() != count) {
+        out.error("The category inventory changed during export. Retry with catalog writes paused.");
+        return false;
+      }
+    } catch (RuntimeException e) {
+      out.error("The categories could not be read, so none were exported.", e);
+      archivesNotWritten++;
+      return false;
+    }
+    out.info("Category count:" + categories.size());
+    for (FolderServerCategory category : categories) {
+      String id = category.getId();
+      String uuid = linkedDataUtil.getUUID(id, CedarResourceType.CATEGORY);
+      Path wrapperDir = path.resolve(uuid.substring(0, 2));
+      wrapperDir.toFile().mkdirs();
+
+      List<FolderServerArc> incomingArcs = neo4jGraphSession.getIncomingArcs(CedarCategoryId.build(id));
+
+      Map<String, Object> contents = new HashMap<>();
+      contents.put(ImportExportConstants.NODE_SUFFIX, category);
+      contents.put(ImportExportConstants.INCOMING_SUFFIX, incomingArcs);
+      if (createZippedContent(wrapperDir, uuid, contents)) {
+        exportedCategories++;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Writes the manifest, which lets impex-importAll tell a damaged category export from one made before categories
+   * were exported.
+   */
+  private void writeManifest(Path exportPath, boolean categoriesComplete) {
+    Path manifest = exportPath.resolve(ImportExportConstants.MANIFEST_FILE);
+    ObjectNode content = JsonMapper.STRICT_MAPPER.createObjectNode();
+    content.put(ImportExportConstants.MANIFEST_FORMAT_VERSION_KEY, ImportExportConstants.MANIFEST_FORMAT_VERSION);
+    content.put(ImportExportConstants.MANIFEST_CATEGORY_ARCHIVES_KEY, exportedCategories);
+    content.put(ImportExportConstants.MANIFEST_CATEGORIES_COMPLETE_KEY, categoriesComplete);
+    try {
+      Files.createDirectories(exportPath);
+      Files.writeString(manifest, prettyMapper.writeValueAsString(content), StandardCharsets.UTF_8);
+    } catch (IOException e) {
+      out.error("Could not write " + manifest, e);
+      archivesNotWritten++;
+    }
+  }
+
+  private boolean createZippedContent(Path wrapperDir, String uuid, Map<String, Object> contents) {
     Path archive = wrapperDir.resolve(uuid + ".zip");
     try (FileOutputStream fos = new FileOutputStream(archive.toFile());
          ZipOutputStream zipOut = new ZipOutputStream(fos)) {
       for (String suffix : contents.keySet()) {
         addZipJsonExport(zipOut, suffix, contents.get(suffix));
       }
+      return true;
     } catch (IOException e) {
       out.error("Could not write " + archive, e);
       archivesNotWritten++;
+      return false;
     }
   }
 

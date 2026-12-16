@@ -28,9 +28,9 @@ references can be checked. Whole-store wipe and full restore still replace the e
 
 ## Backing Up and Restoring Value Constraints and Bound Fields
 
-`cedarat impex-exportAll` writes every user, group, folder and artifact in the local Neo4j and
-MongoDB stores to archives. `cedarat impex-importAll` replaces both stores with the contents of such
-an export. Both act directly on the local stores as the configured administrator.
+`cedarat impex-exportAll` writes every user, group, category, folder and artifact in the local Neo4j
+and MongoDB stores to archives. `cedarat impex-importAll` replaces both stores with the contents of
+such an export. Both act directly on the local stores as the configured administrator.
 
 ### What a Restore Preserves
 
@@ -45,7 +45,25 @@ coded `class`, `branch`, `ontology` and `valueSet` entries with their release pi
 exclusions. A bound field keeps its `_valueConstraintRef`, its effective `_valueConstraints`
 snapshot and its field-local settings.
 
-### Checks before replacing the stores
+### Categories
+
+Categories organize artifacts independently of folders. The export writes one archive per category
+to a `categories` directory, beside `users`, `groups` and `resources`. Each archive holds the
+category's graph node and incoming relationships. These include the parent link, ownership and
+access roles for users and groups. The artifact archive holds the category assignment. It
+covers fields, elements, templates, instances and value constraints. The
+export also writes `export-manifest.json`, which records how many category archives it wrote and
+whether it read every category. The export marks the manifest incomplete before writing
+archives and marks it complete only after the final successful write. A category directory
+without a manifest stops the import. Pause catalog writes during export because reading the
+graph and the documents spans multiple requests.
+
+The import rebuilds the tree from the root down after every user, group and artifact is restored.
+Each category keeps its original CEDAR ID, name, description, `schema:identifier`, recorded creation
+and modification history, parent, owner, roles and assignments. Saved links still resolve after
+restore. A category with no recorded owner is assigned to the restoring administrator and reported.
+
+### Checks Before Replacing the Stores
 
 Run a restore on a separate installation first. The import checks archives before clearing either
 store. The following conditions stop the import and leave the existing installation intact.
@@ -66,21 +84,35 @@ store. The following conditions stop the import and leave the existing installat
 - A binding lacks its exact published definition or its rules disagree with that definition.
   The import checks each schema using the service's artifact reader and rule comparison.
 - A schema containing bindings lacks model version `1.7.0`, or a schema without bindings declares it.
+- The categories do not form one tree. Causes include a missing or second root, a missing parent, a
+  cycle, a parent arc that disagrees with the recorded parent, and two siblings whose names differ
+  only in case.
+- A category archive is unreadable, lacks its node or arcs, or holds an arc no category receives.
+- A category's owner or role names a user or group the export lacks, or a category has two owners.
+- An assignment names a category the export lacks, or assigns a folder.
+- The manifest is unreadable, comes from a newer tool, records an export that could not read every
+  category, or records a number of category archives that the `categories` directory does not hold.
+  A missing category directory stops the import if the manifest records any categories.
 
 Archives from before value constraints remain supported. The importer reads each schema separately
 after collecting the shared definitions, so the order of files in the export is immaterial.
+
+Archives from before category backup also remain supported. Such an export has neither
+`export-manifest.json` nor a `categories` directory. It imports as before without categories, and
+the import reports how many recorded assignments it skipped. Run `cedarat graphDb-createGlobalObjects`
+afterwards to create a root category.
 
 ### Restore Order
 
 The artifact store accepts a bound field, element or template only after the exact revision it
 references is stored. The import therefore writes folders first, then value constraints, each after
 its predecessor, then fields, elements, templates and instances. Arcs follow once every node exists.
-A document the store still refuses fails the import, which names its archive. By then both stores
-have been emptied, so restore the export again after correcting the cause.
+Categories come last, each after its parent, followed by their owners, roles and assignments. A
+document the store refuses or a category write that fails stops the import, which names the cause.
+By then both stores have been emptied, so restore the export again after correcting the cause.
 
 ### What a Restore Does Not Bring Back
 
-- Categories and category attachments (`CONTAINSARTIFACT` and the category tree).
 - The OpenSearch index. Rebuild it with `cedarat search-regenerateIndex` after the restore.
 - Keycloak accounts, credentials and realm settings.
 - MongoDB and Neo4j indexes and uniqueness constraints. Provision them with

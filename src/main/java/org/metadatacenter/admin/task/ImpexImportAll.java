@@ -11,6 +11,9 @@ import org.apache.commons.io.filefilter.DirectoryFileFilter;
 import org.apache.commons.io.filefilter.FileFileFilter;
 import org.bson.BsonDocument;
 import org.bson.Document;
+import org.metadatacenter.admin.task.importexport.CategoryImportValidator;
+import org.metadatacenter.admin.task.importexport.CategoryRestorePlan;
+import org.metadatacenter.admin.task.importexport.CategoryRestorer;
 import org.metadatacenter.admin.task.importexport.ImpexArtifactStores;
 import org.metadatacenter.admin.task.importexport.ImportExportConstants;
 import org.metadatacenter.admin.task.importexport.ValueConstraintImportValidator;
@@ -18,13 +21,18 @@ import org.metadatacenter.bridge.CedarDataServices;
 import org.metadatacenter.cedar.util.dw.ArtifactIdIndexProbe;
 import org.metadatacenter.config.MongoConfig;
 import org.metadatacenter.exception.security.CedarAccessException;
+import org.metadatacenter.id.CedarCategoryId;
+import org.metadatacenter.id.CedarUntypedArtifactId;
 import org.metadatacenter.id.CedarUntypedResourceId;
+import org.metadatacenter.id.CedarUserId;
 import org.metadatacenter.model.CedarResourceType;
 import org.metadatacenter.model.RelationLabel;
 import org.metadatacenter.model.folderserver.basic.FileSystemResource;
+import org.metadatacenter.model.folderserver.basic.FolderServerCategory;
 import org.metadatacenter.rest.context.CedarRequestContext;
 import org.metadatacenter.rest.context.CedarRequestContextFactory;
 import org.metadatacenter.server.AdminServiceSession;
+import org.metadatacenter.server.CategoryServiceSession;
 import org.metadatacenter.server.GraphServiceSession;
 import org.metadatacenter.server.neo4j.cypher.NodeProperty;
 import org.metadatacenter.server.security.model.user.CedarUser;
@@ -38,6 +46,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.zip.ZipFile;
 
@@ -56,8 +65,11 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
   /** The archives whose document the import could not write; any fails the import. */
   private List<String> documentsNotWritten;
 
+  /** The exported identifiers of the categories, whose arcs the category restore writes instead of the arc replay. */
+  private Set<String> categoryIds = java.util.Collections.emptySet();
+
   public ImpexImportAll() {
-    description.add("Imports users, groups, folders and resources from a directory structure");
+    description.add("Imports users, groups, categories, folders and resources from a directory structure");
     description.add("The import is executed using the cedar-admin user");
     description.add("The import source is the $CEDAR_HOME/import folder");
   }
@@ -112,19 +124,30 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
 
     ValueConstraintImportValidator.ValidationResult validation =
         ValueConstraintImportValidator.validateResourceArchives(resourceArchives);
-    if (!auxiliaryErrors.isEmpty() || !validation.isValid()) {
+    // The category tree, its roles and its assignments are checked against the users, groups and artifacts in the
+    // export, so a damaged category export refuses the import rather than being skipped or restored in part.
+    List<Path> categoryArchives = collectArchives(importPath.resolve(ImportExportConstants.CATEGORIES_DIR));
+    CategoryRestorePlan categoryPlan = CategoryImportValidator.validate(importPath, categoryArchives, userArchives,
+        groupArchives, resourceArchives);
+    if (!auxiliaryErrors.isEmpty() || !validation.isValid() || !categoryPlan.isValid()) {
       auxiliaryErrors.forEach(out::error);
       validation.errors().forEach(out::error);
+      categoryPlan.errors().forEach(out::error);
       int resourceErrorCount = validation.errors().size();
+      int categoryErrorCount = categoryPlan.errors().size();
       if (resourceErrorCount > 0) {
         out.error((resourceErrorCount == 1 ? "1 resource archive cannot" : resourceErrorCount + " resource archives cannot")
             + " be imported. Nothing was changed.");
-      } else {
+      } else if (!auxiliaryErrors.isEmpty()) {
         out.error((auxiliaryErrors.size() == 1 ? "1 user or group archive cannot"
             : auxiliaryErrors.size() + " user or group archives cannot") + " be imported. Nothing was changed.");
+      } else {
+        out.error((categoryErrorCount == 1 ? "1 category problem prevents" : categoryErrorCount
+            + " category problems prevent") + " the import. Nothing was changed.");
       }
       return -1;
     }
+    categoryIds = categoryPlan.categoryIds();
 
     // Every collection is emptied before anything is written, so all five must be configured, even for an export
     // made before value constraints existed. Opening the stores here also builds the reference guard before the
@@ -226,17 +249,38 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
       return -1;
     }
 
+    // The categories come last, as their owners, roles and assignments name users, groups and artifacts.
+    CategoryRestorer.Result categoryResult = null;
+    if (categoryPlan.mode() == CategoryRestorePlan.Mode.RESTORE) {
+      out.info("Restoring categories");
+      categoryResult = CategoryRestorer.restore(categoryPlan, administrator.getCedarUser().getId(),
+          categoryGraph(administrator));
+      categoryResult.warnings().forEach(out::warn);
+    }
+
+    boolean failed = false;
     if (!documentsNotWritten.isEmpty()) {
       out.error((documentsNotWritten.size() == 1 ? "1 document was" : documentsNotWritten.size() + " documents were")
           + " not written to the artifact store, so their artifacts cannot be opened: " + documentsNotWritten);
+      failed = true;
+    }
+    if (categoryResult != null && !categoryResult.isComplete()) {
+      categoryResult.errors().forEach(out::error);
+      out.error((categoryResult.errors().size() == 1 ? "1 category write" : categoryResult.errors().size()
+          + " category writes") + " failed, so the category tree is incomplete. Both stores have already been "
+          + "replaced, so restore the export again after correcting the cause.");
+      failed = true;
+    }
+    if (failed) {
       return -1;
     }
-    reportRestoreSummary(userArchives.size(), groupArchives.size(), validation);
+    reportRestoreSummary(userArchives.size(), groupArchives.size(), validation, categoryPlan, categoryResult);
     return 0;
   }
 
   private void reportRestoreSummary(int userCount, int groupCount,
-                                    ValueConstraintImportValidator.ValidationResult validation) {
+                                    ValueConstraintImportValidator.ValidationResult validation,
+                                    CategoryRestorePlan categoryPlan, CategoryRestorer.Result categoryResult) {
     var counts = validation.resourceCounts();
     out.info("Restored " + userCount + " users, " + groupCount + " groups, "
         + counts.getOrDefault(CedarResourceType.FOLDER, 0) + " folders, "
@@ -246,9 +290,44 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
         + counts.getOrDefault(CedarResourceType.INSTANCE, 0) + " instances, and "
         + validation.valueConstraintCount() + " value constraints ("
         + validation.boundFieldCount() + " bound fields verified).");
-    out.info("Not restored by impex-importAll: categories and category attachments, OpenSearch index "
+    String notRestoredCategories = "";
+    if (categoryResult != null) {
+      out.info("Restored " + categoryResult.restoredIds().size() + " categories with "
+          + categoryResult.grantCount() + " roles and " + categoryResult.assignmentCount()
+          + " artifact assignments. Category identifiers and archived provenance were retained.");
+    } else {
+      notRestoredCategories = "categories and category assignments (the export predates category backup"
+          + (categoryPlan.skippedLegacyAssignments() > 0
+          ? "; " + categoryPlan.skippedLegacyAssignments() + " recorded assignments were skipped" : "")
+          + "; run graphDb-createGlobalObjects to create a root category), ";
+    }
+    out.info("Not restored by impex-importAll: " + notRestoredCategories + "OpenSearch index "
         + "(run search-regenerateIndex), Keycloak accounts/credentials, MongoDB/Neo4j indexes and constraints "
         + "(run artifactServer-initDB / graphDb-createIndices), and external terminology server releases.");
+  }
+
+  /** The graph operations of a category restore, through the graph library's sessions, acting as the administrator. */
+  protected CategoryRestorer.CategoryGraph categoryGraph(CedarRequestContext administrator) {
+    CategoryServiceSession categories = CedarDataServices.getInstance().getCategoryServiceSession(administrator);
+    GraphServiceSession graph = CedarDataServices.getInstance().getGraphServiceSession(administrator);
+    return new CategoryRestorer.CategoryGraph() {
+      @Override
+      public String createCategory(CategoryRestorePlan.Category category, String ownerId) {
+        FolderServerCategory created = graph.restoreCategory(category.node(), CedarUserId.build(ownerId));
+        return created == null ? null : created.getId();
+      }
+
+      @Override
+      public boolean grant(String principalId, RelationLabel role, String categoryId) {
+        return graph.createArc(CedarUntypedResourceId.build(principalId), role, CedarCategoryId.build(categoryId));
+      }
+
+      @Override
+      public boolean assign(List<String> restoredCategoryIds, String artifactId) {
+        return categories.attachCategoriesToArtifact(
+            restoredCategoryIds.stream().map(CedarCategoryId::build).toList(), CedarUntypedArtifactId.build(artifactId));
+      }
+    };
   }
 
   private List<Path> collectArchives(Path rootFolder) {
@@ -424,6 +503,12 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
       String targetId = arc.get("targetId").textValue();
       String label = arc.get("label").textValue();
       RelationLabel relationLabel = RelationLabel.forValue(label);
+      // The category restore writes every arc that starts or ends at a category, using its original identifier.
+      // An export without categories records assignments to categories it does not hold, which cannot be restored.
+      if (relationLabel == RelationLabel.CONTAINSARTIFACT
+          || categoryIds.contains(sourceId) || categoryIds.contains(targetId)) {
+        continue;
+      }
       if (relationLabel != null) {
         neo4jGraphSession.createArc(CedarUntypedResourceId.build(sourceId), relationLabel, CedarUntypedResourceId.build(targetId));
       }
