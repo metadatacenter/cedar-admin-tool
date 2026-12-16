@@ -420,7 +420,27 @@ public class ImpexExportAll extends AbstractNeo4JAccessTask {
     }
   }
 
+  // Neo4j maps an unknown relationship type to a null label. Once serialized, the original
+  // type cannot be recovered safely. Reject it while the export manifest still says incomplete.
+  static boolean completeIncomingArcs(Object incoming) {
+    if (!(incoming instanceof List<?> arcs)) return false;
+    for (Object item : arcs) {
+      if (!(item instanceof FolderServerArc arc) || arc.getLabel() == null
+          || arc.getSourceId() == null || arc.getSourceId().isBlank()
+          || arc.getTargetId() == null || arc.getTargetId().isBlank()) return false;
+    }
+    return true;
+  }
+
   private boolean createZippedContent(Path wrapperDir, String uuid, Map<String, Object> contents) {
+    if (!completeIncomingArcs(contents.get(ImportExportConstants.INCOMING_SUFFIX))) {
+      if (archivesNotWritten == 0) {
+        out.error("Incomplete or unknown graph relationship. Check the grant-label migration for installations "
+            + "upgrading from before 3.0.3, then export again.");
+      }
+      archivesNotWritten++;
+      return false;
+    }
     Path archive = wrapperDir.resolve(uuid + ".zip");
     try (FileOutputStream fos = new FileOutputStream(archive.toFile());
          ZipOutputStream zipOut = new ZipOutputStream(fos)) {

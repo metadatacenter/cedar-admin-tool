@@ -330,7 +330,7 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
     };
   }
 
-  private List<Path> collectArchives(Path rootFolder) {
+  static List<Path> collectArchives(Path rootFolder) {
     List<Path> archives = new ArrayList<>();
     processFolder(rootFolder, archives::add);
     return archives;
@@ -357,7 +357,7 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
   }
 
 
-  private void processFolder(Path rootFolder, Consumer<Path> function) {
+  private static void processFolder(Path rootFolder, Consumer<Path> function) {
     File root = rootFolder.toFile();
     File[] files = root.listFiles((FileFilter) FileFileFilter.FILE);
     if (files != null) {
