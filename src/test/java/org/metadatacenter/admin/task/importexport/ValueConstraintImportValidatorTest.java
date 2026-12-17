@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.metadatacenter.model.BiboStatus;
 import org.metadatacenter.model.CedarResourceType;
@@ -455,6 +457,101 @@ class ValueConstraintImportValidatorTest {
 
     assertTrue(result.isValid(), () -> "unexpected errors: " + result.errors());
     assertEquals(List.of(folder, predecessor, successor, boundField), result.restoreOrder());
+  }
+
+  @Test
+  void booleanBindingKeepsFalseAndRejectsInconsistentProjections() throws Exception {
+    String id = "https://repo.metadatacenter.org/value-constraints/10000000-0000-4000-8000-000000000044";
+    String published = BiboStatus.PUBLISHED.getValue();
+    ObjectNode definition = standaloneStringDoc(id, "1.0.0", published, null);
+    definition.putObject("_valueConstraints").put("datatype", "xsd:boolean");
+    Path domain = writeArchive("domain.zip", node(id, "value-constraint", "1.0.0", published, null), definition, arcs());
+    String yaml = """
+        type: boolean-field
+        name: Frozen
+        constraint: {id: "%s", version: 1.0.0}
+        default: false
+        """.formatted(id);
+    ObjectNode field = (ObjectNode) JsonMapper.STRICT_MAPPER.readTree(
+        org.metadatacenter.util.artifact.ArtifactYamlTranscoder.yamlToJsonString(yaml, CedarResourceType.FIELD, null,
+            ref -> java.util.Optional.of(new org.metadatacenter.artifacts.model.reader.JsonValueConstraintReader()
+                .readValueConstraintArtifact(definition)), null));
+    field.put("@id", FIELD_ID);
+    ObjectNode envelope = node(FIELD_ID, "field", "1.0.0", BiboStatus.DRAFT.getValue(), null);
+    JsonNode value = field.at("/_valueConstraints/defaultValue");
+    assertTrue(value.isBoolean() && !value.booleanValue());
+    Path direct = writeArchive("boolean.zip", envelope, field, arcs());
+    var result = ValueConstraintImportValidator.validateResourceArchives(List.of(direct, domain));
+    assertTrue(result.isValid(), () -> result.errors().toString());
+    assertEquals(1, result.boundFieldCount());
+    ((ObjectNode) field.get("_valueConstraints")).put("booleanType", "xsd:int");
+    Path forged = writeArchive("forged.zip", envelope, field, arcs());
+    assertFalse(ValueConstraintImportValidator.validateResourceArchives(List.of(domain, forged)).isValid());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"xsd:date", "xsd:time", "xsd:dateTime"})
+  void verifiesDurationAndRepeatedTemporalSnapshots(String datatype) throws Exception {
+    String durationId = "https://repo.metadatacenter.org/value-constraints/10000000-0000-4000-8000-000000000042";
+    String temporalId = "https://repo.metadatacenter.org/value-constraints/10000000-0000-4000-8000-000000000043";
+    String published = BiboStatus.PUBLISHED.getValue();
+    ObjectNode duration = standaloneStringDoc(durationId, "1.0.0", published, null);
+    duration.putObject("_valueConstraints").put("datatype", "xsd:duration").put("minValue", "PT0S");
+    ObjectNode temporal = standaloneStringDoc(temporalId, "1.0.0", published, null);
+    ObjectNode rules = temporal.putObject("_valueConstraints").put("datatype", datatype);
+    if (datatype.equals("xsd:date")) rules.put("granularity", "day");
+    else rules.put("granularity", "minute").put("timezoneEnabled", false);
+    Path d = writeArchive("duration.zip", node(durationId, "value-constraint", "1.0.0", published, null), duration, arcs());
+    Path t = writeArchive("temporal.zip", node(temporalId, "value-constraint", "1.0.0", published, null), temporal, arcs());
+    var definitions = Map.of(durationId, duration, temporalId, temporal);
+    String yaml = """
+        type: template
+        name: Timing
+        children:
+          - key: elapsed
+            type: duration-field
+            name: Elapsed
+            constraint: {id: "%s", version: 1.0.0}
+          - key: event
+            type: element
+            name: Event
+            children:
+              - key: start
+                type: temporal-field
+                name: Start
+                constraint: {id: "%s", version: 1.0.0}
+                configuration:
+                  multiple: true
+        """.formatted(durationId, temporalId);
+    ObjectNode template = (ObjectNode) JsonMapper.STRICT_MAPPER.readTree(
+        org.metadatacenter.util.artifact.ArtifactYamlTranscoder.yamlToJsonString(yaml, CedarResourceType.TEMPLATE, null,
+            id -> java.util.Optional.of(new org.metadatacenter.artifacts.model.reader.JsonValueConstraintReader()
+                .readValueConstraintArtifact(definitions.get(id.toString()))), null));
+    template.put("@id", TEMPLATE_ID);
+    ObjectNode envelope = node(TEMPLATE_ID, "template", "1.0.0", BiboStatus.DRAFT.getValue(), null);
+    ObjectNode field = (ObjectNode) template.at("/properties/elapsed").deepCopy();
+    field.put("@id", FIELD_ID);
+    Path direct = writeArchive("direct.zip", node(FIELD_ID, "field", "1.0.0", BiboStatus.DRAFT.getValue(), null), field, arcs());
+    Path mixed = writeArchive("mixed.zip", envelope, template, arcs());
+    var result = ValueConstraintImportValidator.validateResourceArchives(List.of(d, t, direct, mixed));
+    assertTrue(result.isValid(), () -> result.errors().toString());
+    assertEquals(3, result.boundFieldCount());
+
+    ObjectNode altered = field.deepCopy();
+    ((ObjectNode)altered.get("_valueConstraints")).put("minValue", "P1D");
+    Path tampered = writeArchive("tampered.zip", node(FIELD_ID, "field", "1.0.0", BiboStatus.DRAFT.getValue(), null),
+        altered, arcs());
+    assertFalse(ValueConstraintImportValidator.validateResourceArchives(List.of(d, tampered)).isValid());
+    ((ObjectNode)field.get("_valueConstraintRef")).put("id", temporalId);
+    Path crossed = writeArchive("cross.zip", node(FIELD_ID, "field", "1.0.0", BiboStatus.DRAFT.getValue(), null), field, arcs());
+    assertFalse(ValueConstraintImportValidator.validateResourceArchives(List.of(d, t, crossed)).isValid());
+    ((ObjectNode)template.at("/properties/event/properties/start/items/_valueConstraints"))
+        .put("temporalGranularity", datatype.equals("xsd:date") ? "year" : "second");
+    Path changed = writeArchive("changed.zip", envelope, template, arcs());
+    assertFalse(ValueConstraintImportValidator.validateResourceArchives(List.of(d, t, changed)).isValid());
+    duration.putObject("_valueConstraints").put("datatype", "xsd:unknown");
+    Path unknown = writeArchive("unknown.zip", node(durationId, "value-constraint", "1.0.0", published, null), duration, arcs());
+    assertFalse(ValueConstraintImportValidator.validateResourceArchives(List.of(unknown)).isValid());
   }
 
   private Path writeArchive(String name, JsonNode node, JsonNode content, JsonNode incomingArcs) throws IOException {

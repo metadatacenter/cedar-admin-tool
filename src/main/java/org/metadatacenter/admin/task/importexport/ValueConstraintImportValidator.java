@@ -8,6 +8,7 @@ import org.metadatacenter.artifacts.model.reader.JsonArtifactReader;
 import org.metadatacenter.artifacts.model.reader.JsonValueConstraintReader;
 import org.metadatacenter.artifacts.model.valueconstraint.ValueConstraintArtifact;
 import org.metadatacenter.artifacts.model.valueconstraint.ValueConstraintProjection;
+import org.metadatacenter.artifacts.model.valueconstraint.ValueConstraintRules;
 import org.metadatacenter.constant.LinkedData;
 import org.metadatacenter.model.BiboStatus;
 import org.metadatacenter.model.CedarResourceType;
@@ -662,8 +663,8 @@ public final class ValueConstraintImportValidator {
       return;
     }
 
-    String targetType = target.definition() == null ? null : target.definition().rules().datatype();
-    if (targetType != null && !targetType.equals("iri") && !targetType.equals("xsd:string")
+    // Keep the archive-specific numeric diagnostic. validateSnapshot checks all kinds and projections.
+    if (target.definition() != null && target.definition().rules() instanceof ValueConstraintRules.NumericRules
         && !"numeric".equals(field.path("_ui").path("inputType").asText())) {
       errors.add(archive + ": bound field at " + location + " is incompatible with numeric value constraint " + refId);
     }
@@ -672,8 +673,10 @@ public final class ValueConstraintImportValidator {
   /** Read the entire schema so nested and repeated fields retain their parent settings. */
   private void validateSnapshot(Path archive, CedarResourceType type, ObjectNode body) {
     String family = switch (type) {
-      case FIELD -> "numeric".equals(body.path("_ui").path("inputType").asText()) ? "numeric field"
-          : body.path("properties").has("@id") ? "controlled-term field" : "text field";
+      case FIELD -> switch (body.path("_ui").path("inputType").asText()) {
+        case "numeric", "duration", "temporal", "boolean" -> body.path("_ui").path("inputType").asText() + " field";
+        default -> body.path("properties").has("@id") ? "controlled-term field" : "text field";
+      };
       default -> type.getValue();
     };
     try {
