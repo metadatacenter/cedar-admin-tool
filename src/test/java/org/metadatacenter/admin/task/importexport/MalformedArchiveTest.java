@@ -219,8 +219,8 @@ class MalformedArchiveTest {
             rules -> pin(rules, 0).put("declaredVersion", "  ")),
         coded("_valueConstraints.values[0].version.declaredVersion must be a non-blank string",
             rules -> pin(rules, 0).put("declaredVersion", 2026)),
-        coded("_valueConstraints.values[3].version must pin a release: a published value constraint cannot use a "
-            + "floating valueSet source", rules -> item(rules, 3).putNull("version")),
+        coded("_valueConstraints.values[0].version must pin a release: a published value constraint cannot use a "
+            + "floating branch source", rules -> item(rules, 0).putNull("version")),
         coded("_valueConstraints.values[2].version must pin a release: a published value constraint cannot use a "
             + "floating ontology source", rules -> item(rules, 2).put("version", "latest")));
   }
@@ -273,10 +273,10 @@ class MalformedArchiveTest {
   }
 
   @Test
-  void acceptsADraftDefinitionWithFloatingOntologyAndValueSet() throws IOException {
+  void acceptsADraftDefinitionWithFloatingOntologyAndBranch() throws IOException {
     ObjectNode doc = codedDoc(VC_ID, DRAFT);
     item(rules(doc), 2).put("version", "latest");
-    item(rules(doc), 3).remove("version");
+    item(rules(doc), 0).remove("version");
     Path archive = archive("vc-draft.zip", node(VC_ID, "1.0.0", DRAFT, null), doc);
 
     ValidationResult result = ValueConstraintImportValidator.validateResourceArchives(List.of(archive));
@@ -535,10 +535,6 @@ class MalformedArchiveTest {
         .put("sourceName", "Human Disease Ontology").put("sourceUri", "https://data.bioontology.org/ontologies/DOID");
     ontology.set("version", releasePin("b", "2026-06-01"));
     ontology.putArray("exclusions").add("http://purl.obolibrary.org/obo/DOID_4");
-    ObjectNode valueSet = values.addObject().put("type", "valueSet").put("sourceAcronym", "CADSR-VS")
-        .put("termBaseIri", "https://cadsr.example.org/vs/1").put("termBaseLabel", "Example Value Set");
-    valueSet.set("version", releasePin("b", "2026-06-01"));
-    valueSet.putArray("exclusions").add("https://cadsr.example.org/term/9");
     return doc;
   }
 

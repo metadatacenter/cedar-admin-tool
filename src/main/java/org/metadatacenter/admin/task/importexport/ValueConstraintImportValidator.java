@@ -102,7 +102,7 @@ public final class ValueConstraintImportValidator {
   private static final Pattern RELEASE_ID = Pattern.compile("[0-9a-f]{64}");
 
   /** Coded operators whose source a published definition must pin to one release. */
-  private static final Set<String> PINNED_ON_PUBLICATION = Set.of("ontology", "branch", "valueSet");
+  private static final Set<String> PINNED_ON_PUBLICATION = Set.of("ontology", "branch");
 
   private static final Set<String> PROVENANCE_TIME_KEYS = Set.of(
       ModelNodeNames.PAV_CREATED_ON, ModelNodeNames.PAV_LAST_UPDATED_ON);
@@ -543,7 +543,7 @@ public final class ValueConstraintImportValidator {
           var content = archivedPart(zip, ImportExportConstants.CONTENT_SUFFIX);
           if (content instanceof ObjectNode schema) {
             int issues = errors.size();
-            boolean bound = walkSchemaNode(archive, schema, "", true);
+            boolean bound = walkSchemaNode(archive, schema, "");
             if (errors.size() == issues && (bound || schema.findValue(ModelNodeNames.VALUE_CONSTRAINT_REF) != null)) {
               validateSnapshot(archive, type, publicDocument(schema));
             }
@@ -557,13 +557,13 @@ public final class ValueConstraintImportValidator {
     }
   }
 
-  private boolean walkSchemaNode(Path archive, JsonNode node, String path, boolean isRoot) {
+  private boolean walkSchemaNode(Path archive, JsonNode node, String path) {
     if (!(node instanceof ObjectNode obj)) {
       return false;
     }
     JsonNode items = obj.get(ModelNodeNames.JSON_SCHEMA_ITEMS);
     if (items instanceof ObjectNode) {
-      return walkSchemaNode(archive, items, path + "/items", false);
+      return walkSchemaNode(archive, items, path + "/items");
     }
 
     String atType = textOrNull(obj.get(LinkedData.TYPE));
@@ -578,12 +578,12 @@ public final class ValueConstraintImportValidator {
             continue;
           }
           String childPath = path + "/properties/" + escapePointer(entry.getKey());
-          if (walkSchemaNode(archive, entry.getValue(), childPath, false)) {
+          if (walkSchemaNode(archive, entry.getValue(), childPath)) {
             anyChildRequires170 = true;
           }
         }
       }
-      checkSchemaVersionCoupling(archive, obj, path, anyChildRequires170, isRoot);
+      checkSchemaVersionCoupling(archive, obj, path, anyChildRequires170);
       return anyChildRequires170;
     }
 
@@ -598,7 +598,7 @@ public final class ValueConstraintImportValidator {
     }
 
     boolean hasRef = obj.has(ModelNodeNames.VALUE_CONSTRAINT_REF);
-    checkSchemaVersionCoupling(archive, obj, path, hasRef, isRoot);
+    checkSchemaVersionCoupling(archive, obj, path, hasRef);
     if (hasRef) {
       boundFieldCount++;
       validateBoundField(archive, obj, path);
@@ -606,8 +606,7 @@ public final class ValueConstraintImportValidator {
     return hasRef;
   }
 
-  private void checkSchemaVersionCoupling(Path archive, ObjectNode node, String path, boolean requires170,
-                                          boolean isRoot) {
+  private void checkSchemaVersionCoupling(Path archive, ObjectNode node, String path, boolean requires170) {
     String version = textOrNull(node.get(ModelNodeNames.SCHEMA_ORG_SCHEMA_VERSION));
     if (requires170) {
       if (!ModelNodeNames.VALUE_CONSTRAINT_MODEL_VERSION.equals(version)) {

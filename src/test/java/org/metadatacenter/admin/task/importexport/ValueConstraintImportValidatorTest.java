@@ -160,7 +160,7 @@ class ValueConstraintImportValidatorTest {
   }
 
   @Test
-  void aNewPublishedValueSetPinCannotReplaceTheOneOnAnOlderBoundField() throws Exception {
+  void aNewPublishedOntologyPinCannotReplaceTheOneOnAnOlderBoundField() throws Exception {
     String status = BiboStatus.PUBLISHED.getValue();
     String nextId = "https://repo.metadatacenter.org/value-constraints/10000000-0000-4000-8000-000000000099";
     Path original = writeArchive("original.zip", node(VC_CODED_ID, "value-constraint", "1.0.0", status, null),
@@ -168,7 +168,7 @@ class ValueConstraintImportValidatorTest {
     ObjectNode next = standaloneCodedDoc(nextId, "2.0.0", status);
     next.put("pav:previousVersion", VC_CODED_ID);
     String newPin = "c".repeat(64);
-    ((ObjectNode) next.at("/_valueConstraints/values/3/version")).put("id", newPin);
+    ((ObjectNode) next.at("/_valueConstraints/values/2/version")).put("id", newPin);
     Path successor = writeArchive("next.zip", node(nextId, "value-constraint", "2.0.0", status, VC_CODED_ID),
         next, arcs());
     ObjectNode field = boundCodedFieldDoc(VC_CODED_ID, "1.0.0");
@@ -179,7 +179,7 @@ class ValueConstraintImportValidatorTest {
     assertEquals(2, valid.valueConstraintCount());
     assertEquals(1, valid.boundFieldCount());
 
-    ((ObjectNode) field.at("/_valueConstraints/valueSets/0/version")).put("id", newPin);
+    ((ObjectNode) field.at("/_valueConstraints/ontologies/0/version")).put("id", newPin);
     Path drifted = writeArchive("drifted.zip", graph, field, arcs());
     var refused = ValueConstraintImportValidator.validateResourceArchives(List.of(original, successor, drifted));
     assertTrue(refused.errors().stream().anyMatch(e -> e.contains("bound controlled-term field effective rules")),
@@ -685,14 +685,6 @@ class ValueConstraintImportValidatorTest {
     ont.put("sourceUri", "https://data.bioontology.org/ontologies/DOID");
     ont.set("version", doidPin());
     ont.putArray("exclusions").add("http://purl.obolibrary.org/obo/DOID_4");
-
-    ObjectNode vs = values.addObject();
-    vs.put("type", "valueSet");
-    vs.put("sourceAcronym", "CADSR-VS");
-    vs.put("termBaseIri", "https://cadsr.example.org/vs/1");
-    vs.put("termBaseLabel", "Example Value Set");
-    vs.set("version", doidPin());
-    vs.putArray("exclusions").add("https://cadsr.example.org/term/9");
     return doc;
   }
 
@@ -786,13 +778,19 @@ class ValueConstraintImportValidatorTest {
     ont.put("name", "Human Disease Ontology");
     ont.set("version", doidPin());
     ont.putArray("exclusions").add("http://purl.obolibrary.org/obo/DOID_4");
-
-    ObjectNode vs = vc.putArray("valueSets").addObject();
-    vs.put("uri", "https://cadsr.example.org/vs/1");
-    vs.put("vsCollection", "CADSR-VS");
-    vs.put("name", "Example Value Set");
-    vs.set("version", doidPin());
-    vs.putArray("exclusions").add("https://cadsr.example.org/term/9");
     return field;
+  }
+
+  @Test
+  void refusesRetiredStandaloneValueSetOperands() throws Exception {
+    String status = BiboStatus.DRAFT.getValue();
+    ObjectNode doc = standaloneCodedDoc(VC_CODED_ID, "1.0.0", status);
+    ((ArrayNode) doc.at("/_valueConstraints/values")).addObject()
+        .put("type", "valueSet").put("sourceAcronym", "CADSR-VS")
+        .put("termBaseIri", "https://cadsr.example.org/vs/1").put("termBaseLabel", "Example Value Set");
+    Path archive = writeArchive("retired.zip", node(VC_CODED_ID, "value-constraint", "1.0.0", status, null), doc, arcs());
+    var result = ValueConstraintImportValidator.validateResourceArchives(List.of(archive));
+    assertTrue(result.errors().stream().anyMatch(error -> error.contains("unsupported coded entry type")),
+        () -> "" + result.errors());
   }
 }

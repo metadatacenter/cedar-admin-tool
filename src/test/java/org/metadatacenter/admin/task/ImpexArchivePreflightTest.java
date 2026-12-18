@@ -112,4 +112,31 @@ class ImpexArchivePreflightTest {
     }
   }
 
+
+  @Test
+  void restoreUsesValidatedCopyAndReportsReadFailures(@org.junit.jupiter.api.io.TempDir Path root) throws IOException {
+    Path source = Files.createDirectories(root.resolve("export/users")).resolve("user.zip");
+    String node = ImportExportConstants.NODE_SUFFIX;
+    try (var zip = new java.util.zip.ZipOutputStream(Files.newOutputStream(source))) {
+      zip.putNextEntry(new ZipEntry(node));
+      zip.write("{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      zip.putNextEntry(new ZipEntry(ImportExportConstants.CONTENT_SUFFIX));
+      zip.write('{');
+    }
+    Path staged = Files.createDirectory(root.resolve("private"));
+    ImpexImportAll.stageExport(root.resolve("export"), staged);
+    Files.delete(source);
+    Path copy = staged.resolve("users/user.zip");
+    assertTrue(ImpexImportAll.getArchivedFile(copy, node).isObject());
+    assertTrue(ImpexImportAll.getArchivedFile(copy, ImportExportConstants.INCOMING_SUFFIX).isEmpty());
+    for (String name : List.of("missing", ImportExportConstants.CONTENT_SUFFIX)) {
+      var error = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+          () -> ImpexImportAll.getArchivedFile(copy, name));
+      assertTrue(error.getMessage().contains("user.zip") && error.getMessage().contains(name));
+      assertTrue(error.getCause() instanceof IOException);
+    }
+    Files.delete(copy);
+    org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+        () -> ImpexImportAll.getArchivedFile(copy, node));
+  }
 }
