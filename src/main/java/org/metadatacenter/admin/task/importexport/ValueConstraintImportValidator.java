@@ -7,7 +7,10 @@ import org.metadatacenter.artifacts.model.core.SchemaArtifact;
 import org.metadatacenter.artifacts.model.reader.JsonArtifactReader;
 import org.metadatacenter.artifacts.model.reader.JsonValueConstraintReader;
 import org.metadatacenter.artifacts.model.valueconstraint.ValueConstraintArtifact;
+import org.metadatacenter.artifacts.model.valueconstraint.ValueConstraintException;
 import org.metadatacenter.artifacts.model.valueconstraint.ValueConstraintProjection;
+import org.metadatacenter.artifacts.model.valueconstraint.ValueConstraintReference;
+import org.metadatacenter.artifacts.model.valueconstraint.ValueConstraintResolver;
 import org.metadatacenter.artifacts.model.valueconstraint.ValueConstraintRules;
 import org.metadatacenter.constant.LinkedData;
 import org.metadatacenter.model.BiboStatus;
@@ -23,13 +26,17 @@ import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Deque;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -46,11 +53,17 @@ import java.util.zip.ZipFile;
  * constraints existed holds only folders, fields, elements, templates and instances at model version 1.6.0 or
  * earlier, and it is accepted as before. For an export that holds value constraints, the validator checks each
  * standalone definition's envelope, provenance, rules and terminology release pins; each predecessor chain; each
- * bound field's exact reference and effective rule snapshot; the {@code 1.7.0} model version of every schema that
- * holds a binding; and every incoming arc's label. Any finding refuses the import before either store is changed.
+ * reference a coded definition makes to another definition; each bound field's exact reference and effective rule
+ * snapshot; the {@code 1.7.0} model version of every schema that holds a binding; and every incoming arc's label.
+ * Any finding refuses the import before either store is changed.
  *
- * <p>The store checks the envelope. The same reader and projection used for HTTP writes check the rules
- * and field snapshots. The import also verifies the revision graph and the presence of release pins offline.
+ * <p>A coded definition can be composed: beside {@code values} it can state an {@code exclude} list, and either
+ * list can hold an {@code intersection} of atomic operands or a {@code reference} to another published coded
+ * definition. Each reference must identify a definition the import holds, at its exact version.
+ *
+ * <p>The store checks the envelope. The same reader and projection used for HTTP writes check the rules, the
+ * reference graph and field snapshots. The import also verifies the revision graph and the presence of release
+ * pins offline.
  */
 public final class ValueConstraintImportValidator {
 
@@ -74,7 +87,12 @@ public final class ValueConstraintImportValidator {
       ModelNodeNames.JSON_SCHEMA_ENUM,
       ModelNodeNames.VALUE_CONSTRAINT_REF);
 
-  private static final Set<String> COMPOSITION_OPERATORS = Set.of("intersection", "reference");
+  private static final String OPERAND_TYPE = "type";
+  private static final String OPERAND_VERSION = "version";
+  private static final String PER_SOURCE_EXCLUSIONS = "exclusions";
+  private static final Set<String> REFERENCE_KEYS = Set.of(OPERAND_TYPE,
+      ModelNodeNames.VALUE_CONSTRAINT_REF_ID, ModelNodeNames.VALUE_CONSTRAINT_REF_VERSION);
+  private static final Set<String> INTERSECTION_KEYS = Set.of(OPERAND_TYPE, ModelNodeNames.VALUE_CONSTRAINTS_OF);
 
   private static final Set<String> METADATA_PROPERTY_KEYS = Set.of(
       ModelNodeNames.JSON_LD_CONTEXT,
@@ -140,20 +158,27 @@ public final class ValueConstraintImportValidator {
   private final Map<CedarResourceType, Integer> counts = new EnumMap<>(CedarResourceType.class);
   private final Map<CedarResourceType, List<Path>> archivesByType = new EnumMap<>(CedarResourceType.class);
   private final Map<String, StandaloneValueConstraint> valueConstraints = new LinkedHashMap<>();
+  private List<StandaloneValueConstraint> valueConstraintRestoreOrder = List.of();
   private int boundFieldCount = 0;
 
   /**
    * Validates every archive in {@code resourceArchives} and returns all findings. When the archives are valid, the
    * result also gives the order in which a restore writes them: folders, then value constraints with each
-   * predecessor before its successor, then fields, elements, templates and instances. A bound schema artifact is
-   * therefore written only after the exact revision it references.
+   * predecessor before its successor and each referenced definition before the definitions that refer to it, then
+   * fields, elements, templates and instances. A bound schema artifact is therefore written only after the exact
+   * revision it references and every revision that revision refers to.
    */
   public static ValidationResult validateResourceArchives(List<Path> resourceArchives) {
     ValueConstraintImportValidator validator = new ValueConstraintImportValidator();
     for (Path archive : resourceArchives) {
       validator.inspectArchive(archive);
     }
+    int definitionIssues = validator.errors.size();
     validator.validatePredecessorChains();
+    validator.validateReferenceGraphs();
+    if (validator.errors.size() == definitionIssues) {
+      validator.orderValueConstraints();
+    }
     validator.validateBoundSchemas();
     List<Path> restoreOrder = validator.errors.isEmpty() ? validator.restoreOrder() : List.of();
     return new ValidationResult(
@@ -168,7 +193,7 @@ public final class ValueConstraintImportValidator {
     List<Path> order = new ArrayList<>();
     for (CedarResourceType type : RESTORE_TYPE_ORDER) {
       if (type == CedarResourceType.VALUE_CONSTRAINT) {
-        valueConstraintsPredecessorsFirst().forEach(vc -> order.add(vc.archive()));
+        valueConstraintRestoreOrder.forEach(vc -> order.add(vc.archive()));
       } else {
         order.addAll(archivesByType.getOrDefault(type, List.of()));
       }
@@ -176,21 +201,72 @@ public final class ValueConstraintImportValidator {
     return List.copyOf(order);
   }
 
-  /** The value constraints ordered by their distance from the start of their chain, which is known to be acyclic. */
-  private List<StandaloneValueConstraint> valueConstraintsPredecessorsFirst() {
-    Map<String, Integer> depth = new HashMap<>();
+  /**
+   * Orders the value constraints so that each follows every definition it depends on: its
+   * {@code pav:previousVersion} and the target of each of its references. Each definition is placed at its longest
+   * distance from a definition with no dependency, and definitions at the same distance keep the order in which the
+   * archives were given. A dependency the import does not hold has already been reported, as has a cycle within
+   * the predecessor chains or within the reference graph. Those two graphs together can still form a cycle, which
+   * is reported here because no restore order could write either definition first.
+   */
+  private void orderValueConstraints() {
+    Map<String, Set<String>> dependents = new HashMap<>();
+    Map<String, Integer> unmet = new HashMap<>();
     for (StandaloneValueConstraint vc : valueConstraints.values()) {
-      int d = 0;
-      String cursor = vc.previousVersion();
-      while (cursor != null) {
-        d++;
-        cursor = valueConstraints.get(cursor).previousVersion();
+      Set<String> dependencies = new LinkedHashSet<>();
+      if (vc.previousVersion() != null && valueConstraints.containsKey(vc.previousVersion())) {
+        dependencies.add(vc.previousVersion());
       }
-      depth.put(vc.id(), d);
+      for (ValueConstraintReference reference : references(vc)) {
+        String target = reference.id().toString();
+        if (valueConstraints.containsKey(target)) {
+          dependencies.add(target);
+        }
+      }
+      unmet.put(vc.id(), dependencies.size());
+      for (String dependency : dependencies) {
+        dependents.computeIfAbsent(dependency, d -> new LinkedHashSet<>()).add(vc.id());
+      }
     }
-    List<StandaloneValueConstraint> ordered = new ArrayList<>(valueConstraints.values());
-    ordered.sort(java.util.Comparator.comparingInt(vc -> depth.get(vc.id())));
-    return ordered;
+
+    Map<String, Integer> distance = new HashMap<>();
+    Deque<String> ready = new ArrayDeque<>();
+    for (StandaloneValueConstraint vc : valueConstraints.values()) {
+      if (unmet.get(vc.id()) == 0) {
+        ready.add(vc.id());
+        distance.put(vc.id(), 0);
+      }
+    }
+    while (!ready.isEmpty()) {
+      String id = ready.poll();
+      int next = distance.get(id) + 1;
+      for (String dependent : dependents.getOrDefault(id, Set.of())) {
+        distance.merge(dependent, next, Math::max);
+        if (unmet.merge(dependent, -1, Integer::sum) == 0) {
+          ready.add(dependent);
+        }
+      }
+    }
+
+    List<StandaloneValueConstraint> ordered = new ArrayList<>();
+    for (StandaloneValueConstraint vc : valueConstraints.values()) {
+      if (unmet.get(vc.id()) == 0) {
+        ordered.add(vc);
+      } else {
+        errors.add(vc.archive() + ": value constraint '" + vc.id() + "' depends on itself through its "
+            + "pav:previousVersion and reference dependencies, so no restore order can write them first");
+      }
+    }
+    ordered.sort(Comparator.comparingInt(vc -> distance.get(vc.id())));
+    valueConstraintRestoreOrder = List.copyOf(ordered);
+  }
+
+  /** The distinct references a parsed coded definition makes, in values, exclusions and intersections. */
+  private static List<ValueConstraintReference> references(StandaloneValueConstraint vc) {
+    if (vc.definition() == null || !(vc.definition().rules() instanceof ValueConstraintRules.CodedRules coded)) {
+      return List.of();
+    }
+    return coded.references().map(ValueConstraintRules.CodedOperand.ReferenceOperand::reference).distinct().toList();
   }
 
   /**
@@ -404,38 +480,109 @@ public final class ValueConstraintImportValidator {
   }
 
   private void validateStandaloneRules(Path archive, ObjectNode constraints, boolean published) {
-    if (constraints.has(ModelNodeNames.VALUE_CONSTRAINTS_EXCLUDE)) {
-      errors.add(archive + ": unsupported composition key '_valueConstraints.exclude' in standalone value constraint");
-    }
-
-    if (ModelNodeNames.VALUE_CONSTRAINTS_DATATYPE_IRI.equals(
-        textOrNull(constraints.get(ModelNodeNames.VALUE_CONSTRAINTS_DATATYPE)))) {
+    boolean coded = ModelNodeNames.VALUE_CONSTRAINTS_DATATYPE_IRI.equals(
+        textOrNull(constraints.get(ModelNodeNames.VALUE_CONSTRAINTS_DATATYPE)));
+    if (coded) {
       validateCodedRules(archive, constraints, published);
+    } else if (constraints.has(ModelNodeNames.VALUE_CONSTRAINTS_EXCLUDE)) {
+      errors.add(archive + ": _valueConstraints.exclude applies only to a coded value constraint, whose datatype is '"
+          + ModelNodeNames.VALUE_CONSTRAINTS_DATATYPE_IRI + "'");
     }
   }
 
+  /**
+   * Checks the shape of a coded definition's {@code values} and optional {@code exclude}, and the release pin of
+   * every ontology and branch operand they hold, including those within an intersection. The reader then checks
+   * each operand's content, and {@link #validateReferenceGraphs} checks what each reference identifies.
+   */
   private void validateCodedRules(Path archive, ObjectNode constraints, boolean published) {
     JsonNode valuesNode = constraints.get(ModelNodeNames.VALUE_CONSTRAINTS_VALUES);
-    if (!(valuesNode instanceof ArrayNode values) || values.isEmpty()) {
+    if (valuesNode instanceof ArrayNode values && !values.isEmpty()) {
+      validateOperands(archive, values, "_valueConstraints." + ModelNodeNames.VALUE_CONSTRAINTS_VALUES, published);
+    } else {
       errors.add(archive + ": coded value constraint requires a non-empty _valueConstraints.values array");
+    }
+    if (constraints.has(ModelNodeNames.VALUE_CONSTRAINTS_EXCLUDE)) {
+      JsonNode excludeNode = constraints.get(ModelNodeNames.VALUE_CONSTRAINTS_EXCLUDE);
+      if (excludeNode instanceof ArrayNode exclude && !exclude.isEmpty()) {
+        validateOperands(archive, exclude, "_valueConstraints." + ModelNodeNames.VALUE_CONSTRAINTS_EXCLUDE,
+            published);
+      } else {
+        errors.add(archive + ": _valueConstraints.exclude must be a non-empty array; omit it to exclude nothing");
+      }
+    }
+  }
+
+  private void validateOperands(Path archive, ArrayNode operands, String listPath, boolean published) {
+    for (int i = 0; i < operands.size(); i++) {
+      validateOperand(archive, operands.get(i), listPath + "[" + i + "]", published, false);
+    }
+  }
+
+  private void validateOperand(Path archive, JsonNode item, String itemPath, boolean published,
+                               boolean inIntersection) {
+    if (!(item instanceof ObjectNode operand)) {
+      errors.add(archive + ": " + itemPath + " must be an object");
       return;
     }
-    for (int i = 0; i < values.size(); i++) {
-      JsonNode item = values.get(i);
-      String itemPath = "_valueConstraints.values[" + i + "]";
-      if (!(item instanceof ObjectNode obj)) {
-        errors.add(archive + ": " + itemPath + " must be an object");
-        continue;
+    String opType = textOrNull(operand.get(OPERAND_TYPE));
+    if (opType == null) {
+      errors.add(archive + ": " + itemPath + " is missing 'type'");
+      return;
+    }
+    if (!ModelNodeNames.VALUE_CONSTRAINTS_OPERAND_TYPES.contains(opType)) {
+      errors.add(archive + ": unsupported coded entry type '" + opType + "' at " + itemPath);
+      return;
+    }
+    switch (opType) {
+      case ModelNodeNames.VALUE_CONSTRAINTS_OPERAND_INTERSECTION -> {
+        if (inIntersection) {
+          errors.add(archive + ": nested intersection at " + itemPath
+              + "; an intersection lists only ontology, class, branch and reference operands");
+        } else {
+          validateIntersection(archive, operand, itemPath, published);
+        }
       }
-      String opType = textOrNull(obj.get("type"));
-      if (opType == null) {
-        errors.add(archive + ": " + itemPath + " is missing 'type'");
-        continue;
+      case ModelNodeNames.VALUE_CONSTRAINTS_OPERAND_REFERENCE -> validateReference(archive, operand, itemPath);
+      default -> {
+        if (operand.has(PER_SOURCE_EXCLUSIONS)) {
+          errors.add(archive + ": retired per-source 'exclusions' at " + itemPath
+              + "; a standalone definition removes terms with _valueConstraints.exclude");
+        }
+        validateReleasePin(archive, opType, operand.get(OPERAND_VERSION), itemPath, published);
       }
-      if (COMPOSITION_OPERATORS.contains(opType)) {
-        errors.add(archive + ": unsupported composition operator '" + opType + "' at " + itemPath);
+    }
+  }
+
+  private void validateIntersection(Path archive, ObjectNode intersection, String itemPath, boolean published) {
+    intersection.fieldNames().forEachRemaining(key -> {
+      if (!INTERSECTION_KEYS.contains(key)) {
+        errors.add(archive + ": " + itemPath + " must state only 'type' and 'of', not '" + key + "'");
       }
-      validateReleasePin(archive, opType, item.get("version"), itemPath, published);
+    });
+    JsonNode ofNode = intersection.get(ModelNodeNames.VALUE_CONSTRAINTS_OF);
+    if (!(ofNode instanceof ArrayNode of) || of.size() < 2) {
+      errors.add(archive + ": " + itemPath + ".of must be an array of at least two operands");
+      return;
+    }
+    for (int j = 0; j < of.size(); j++) {
+      validateOperand(archive, of.get(j), itemPath + ".of[" + j + "]", published, true);
+    }
+  }
+
+  /** A definition states a reference by exact id and version only; the referenced rules are never copied into it. */
+  private void validateReference(Path archive, ObjectNode reference, String itemPath) {
+    reference.fieldNames().forEachRemaining(key -> {
+      if (!REFERENCE_KEYS.contains(key)) {
+        errors.add(archive + ": " + itemPath + " must state only 'type', 'id' and 'version', not '" + key + "'");
+      }
+    });
+    if (!ValueConstraintDocuments.isValueConstraintIri(
+        textOrNull(reference.get(ModelNodeNames.VALUE_CONSTRAINT_REF_ID)))) {
+      errors.add(archive + ": " + itemPath + ".id must be a value-constraint IRI");
+    }
+    if (!isValidArtifactVersion(textOrNull(reference.get(ModelNodeNames.VALUE_CONSTRAINT_REF_VERSION)))) {
+      errors.add(archive + ": " + itemPath + ".version must be a non-zero semantic version");
     }
   }
 
@@ -527,6 +674,65 @@ public final class ValueConstraintImportValidator {
     }
   }
 
+  /**
+   * Checks every reference a coded definition makes. Each must identify a coded definition the import holds, at
+   * the exact version the import holds, and published. Once every reference meets that, each definition's
+   * references are resolved as the projection resolves them for a bound field, which refuses a cycle and a graph
+   * deeper or wider than {@link ValueConstraintProjection.Limits#DEFAULT}.
+   */
+  private void validateReferenceGraphs() {
+    boolean unresolvable = false;
+    for (StandaloneValueConstraint vc : valueConstraints.values()) {
+      for (ValueConstraintReference reference : references(vc)) {
+        StandaloneValueConstraint target = valueConstraints.get(reference.id().toString());
+        String problem = referenceProblem(reference, target);
+        if (problem != null) {
+          errors.add(vc.archive() + ": reference to '" + reference.id() + "' (version " + reference.version() + ") "
+              + problem);
+          unresolvable = true;
+        } else if (target.definition() == null) {
+          // The target's own archive has already been refused for its unreadable definition.
+          unresolvable = true;
+        }
+      }
+    }
+    if (unresolvable) {
+      return;
+    }
+
+    ValueConstraintResolver resolver = id -> Optional.ofNullable(valueConstraints.get(id.toString()))
+        .map(StandaloneValueConstraint::definition);
+    for (StandaloneValueConstraint vc : valueConstraints.values()) {
+      if (references(vc).isEmpty()) {
+        continue;
+      }
+      try {
+        ValueConstraintProjection.resolveRules(vc.definition().rules(), resolver);
+      } catch (ValueConstraintException unresolved) {
+        errors.add(vc.archive() + ": references of value constraint '" + vc.id() + "' cannot be resolved ("
+            + unresolved.getMessage() + ")");
+      }
+    }
+  }
+
+  /** Why {@code target} cannot be what {@code reference} identifies, or {@code null} when it can. */
+  private static String referenceProblem(ValueConstraintReference reference, StandaloneValueConstraint target) {
+    if (target == null) {
+      return "identifies a value constraint the import does not hold";
+    }
+    if (!reference.version().toString().equals(target.version())) {
+      return "does not match the version '" + target.version() + "' the import holds";
+    }
+    if (!BiboStatus.PUBLISHED.getValue().equals(target.status())) {
+      return "identifies a value constraint that is not published (status '" + target.status() + "')";
+    }
+    if (target.definition() != null && !(target.definition().rules() instanceof ValueConstraintRules.CodedRules)) {
+      return "identifies a value constraint of datatype '" + target.definition().datatype()
+          + "'; a reference identifies only one of datatype '" + ModelNodeNames.VALUE_CONSTRAINTS_DATATYPE_IRI + "'";
+    }
+    return null;
+  }
+
   // MongoDB adds its own key to the archived document. It is never part of the JSON-LD model.
   private static ObjectNode publicDocument(ObjectNode stored) {
     ObjectNode body = stored.deepCopy();
@@ -587,17 +793,18 @@ public final class ValueConstraintImportValidator {
       return anyChildRequires170;
     }
 
-    JsonNode constraints = obj.get(ModelNodeNames.VALUE_CONSTRAINTS);
-    if (constraints instanceof ObjectNode constraintsObj) {
-      if (constraintsObj.has(ModelNodeNames.VALUE_CONSTRAINTS_VALUES)) {
-        errors.add(archive + ": unsupported composite '_valueConstraints.values' at " + displayPath(path));
-      }
-      if (constraintsObj.has(ModelNodeNames.VALUE_CONSTRAINTS_EXCLUDE)) {
-        errors.add(archive + ": unsupported composite '_valueConstraints.exclude' at " + displayPath(path));
+    // A composed coded rule reaches a field only as the snapshot of a bound definition, which validateSnapshot
+    // checks against the projection, resolved references included. An unbound field has no such source.
+    boolean hasRef = obj.has(ModelNodeNames.VALUE_CONSTRAINT_REF);
+    if (!hasRef && obj.get(ModelNodeNames.VALUE_CONSTRAINTS) instanceof ObjectNode constraints) {
+      for (String composed : List.of(ModelNodeNames.VALUE_CONSTRAINTS_VALUES, ModelNodeNames.VALUE_CONSTRAINTS_EXCLUDE)) {
+        if (constraints.has(composed)) {
+          errors.add(archive + ": unbound field at " + displayPath(path) + " must not carry '_valueConstraints."
+              + composed + "'; only a bound field's snapshot holds a composed coded rule");
+        }
       }
     }
 
-    boolean hasRef = obj.has(ModelNodeNames.VALUE_CONSTRAINT_REF);
     checkSchemaVersionCoupling(archive, obj, path, hasRef);
     if (hasRef) {
       boundFieldCount++;

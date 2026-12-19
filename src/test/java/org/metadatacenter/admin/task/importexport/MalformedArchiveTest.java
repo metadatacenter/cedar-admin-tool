@@ -46,6 +46,7 @@ class MalformedArchiveTest {
   private static final String USER_ID = "https://metadatacenter.org/users/80000000-0000-4000-8000-000000000001";
   private static final String PUBLISHED = BiboStatus.PUBLISHED.getValue();
   private static final String DRAFT = BiboStatus.DRAFT.getValue();
+  private static final String DOID_4 = "http://purl.obolibrary.org/obo/DOID_4";
   private static final String NO_NODE = "it holds no graph node of a folder, field, element, template, instance or value-constraint";
 
   @TempDir
@@ -205,8 +206,45 @@ class MalformedArchiveTest {
         coded("coded value constraint requires a non-empty _valueConstraints.values array", rules -> rules.put("values", "CL")),
         coded("_valueConstraints.values[1] must be an object", rules -> values(rules).set(1, rules.textNode("neuron"))),
         coded("_valueConstraints.values[1] is missing 'type'", rules -> item(rules, 1).remove("type")),
-        coded("unsupported composition operator 'reference' at _valueConstraints.values[1]",
-            rules -> item(rules, 1).put("type", "reference")),
+        coded("unsupported coded entry type 'valueSet' at _valueConstraints.values[1]",
+            rules -> item(rules, 1).put("type", "valueSet")),
+        coded("unsupported coded entry type 'union' at _valueConstraints.values[1]",
+            rules -> item(rules, 1).put("type", "union")),
+        coded("retired per-source 'exclusions' at _valueConstraints.values[2]",
+            rules -> item(rules, 2).putArray("exclusions").add(DOID_4)),
+        coded("retired per-source 'exclusions' at _valueConstraints.exclude[0]",
+            rules -> rules.putArray("exclude").add(ontologyOperand().set("exclusions", obj().arrayNode().add(DOID_4)))),
+        // Top-level exclusion
+        coded("_valueConstraints.exclude must be a non-empty array; omit it to exclude nothing",
+            rules -> rules.putArray("exclude")),
+        coded("_valueConstraints.exclude must be a non-empty array; omit it to exclude nothing",
+            rules -> rules.put("exclude", "DOID_4")),
+        coded("_valueConstraints.exclude[0] is missing 'type'",
+            rules -> rules.putArray("exclude").addObject().put("termIri", DOID_4)),
+        coded("unsupported coded entry type 'valueSet' at _valueConstraints.exclude[0]",
+            rules -> rules.putArray("exclude").addObject().put("type", "valueSet")),
+        // Intersections
+        coded("_valueConstraints.values[3].of must be an array of at least two operands",
+            rules -> values(rules).add(intersection(classOperand()))),
+        coded("_valueConstraints.values[3].of must be an array of at least two operands",
+            rules -> values(rules).addObject().put("type", "intersection").put("of", "CL")),
+        coded("_valueConstraints.values[3] must state only 'type' and 'of', not 'termLabel'",
+            rules -> values(rules).add(intersection(classOperand(), ontologyOperand()).put("termLabel", "neuron"))),
+        coded("nested intersection at _valueConstraints.values[3].of[1]",
+            rules -> values(rules).add(intersection(classOperand(), intersection(classOperand(), ontologyOperand())))),
+        coded("unsupported coded entry type 'valueSet' at _valueConstraints.exclude[0].of[0]",
+            rules -> rules.putArray("exclude").add(intersection(obj().put("type", "valueSet"), classOperand()))),
+        // References
+        coded("_valueConstraints.values[1] must state only 'type', 'id' and 'version', not 'resolved'",
+            rules -> values(rules).set(1, reference(VC_NEXT_ID, "1.0.0").set("resolved", obj()))),
+        coded("_valueConstraints.values[1].id must be a value-constraint IRI",
+            rules -> values(rules).set(1, reference(FIELD_ID, "1.0.0"))),
+        coded("_valueConstraints.exclude[0].version must be a non-zero semantic version",
+            rules -> rules.putArray("exclude").add(reference(VC_NEXT_ID, "0.0.0"))),
+        coded("_valueConstraints.values[3].of[1].version must be a non-zero semantic version",
+            rules -> values(rules).add(intersection(classOperand(), reference(VC_NEXT_ID, "latest")))),
+        coded("_valueConstraints.exclude applies only to a coded value constraint, whose datatype is 'iri'",
+            rules -> rules.put("datatype", "xsd:string").putArray("exclude").add(classOperand())),
         coded("_valueConstraints.values[0].version string must be 'latest'", rules -> item(rules, 0).put("version", "v2026")),
         coded("_valueConstraints.values[0].version must be 'latest' or a release pin object",
             rules -> item(rules, 0).put("version", 2026)),
@@ -222,7 +260,19 @@ class MalformedArchiveTest {
         coded("_valueConstraints.values[0].version must pin a release: a published value constraint cannot use a "
             + "floating branch source", rules -> item(rules, 0).putNull("version")),
         coded("_valueConstraints.values[2].version must pin a release: a published value constraint cannot use a "
-            + "floating ontology source", rules -> item(rules, 2).put("version", "latest")));
+            + "floating ontology source", rules -> item(rules, 2).put("version", "latest")),
+        // Release pins inside intersections and exclusions
+        coded("_valueConstraints.values[3].of[1].version must pin a release: a published value constraint cannot use "
+            + "a floating ontology source",
+            rules -> values(rules).add(intersection(classOperand(), ontologyOperand().put("version", "latest")))),
+        coded("_valueConstraints.values[3].of[0].version must pin a release: a published value constraint cannot use "
+            + "a floating branch source",
+            rules -> values(rules).add(intersection(branchOperand().without("version"), classOperand()))),
+        coded("_valueConstraints.exclude[0].version must pin a release: a published value constraint cannot use a "
+            + "floating ontology source", rules -> rules.putArray("exclude").add(ontologyOperand().without("version"))),
+        coded("_valueConstraints.exclude[0].of[1].version.id must identify a release",
+            rules -> rules.putArray("exclude").add(intersection(classOperand(),
+                ontologyOperand().set("version", releasePin("B", "2026-06-01"))))));
   }
 
   @ParameterizedTest(name = "{0}")
@@ -252,7 +302,11 @@ class MalformedArchiveTest {
           n.putNull("pav:previousVersion");
         }),
         coded("release pin without optional dates", rules -> pin(rules, 0).without(List.of("effectiveDate",
-            "declaredVersion"))));
+            "declaredVersion"))),
+        coded("composed definition with a pinned intersection and a top-level exclusion", rules -> {
+          values(rules).add(intersection(branchOperand(), ontologyOperand()));
+          rules.putArray("exclude").add(classOperand()).add(intersection(ontologyOperand(), classOperand()));
+        }));
   }
 
   @ParameterizedTest(name = "{0}")
@@ -277,6 +331,8 @@ class MalformedArchiveTest {
     ObjectNode doc = codedDoc(VC_ID, DRAFT);
     item(rules(doc), 2).put("version", "latest");
     item(rules(doc), 0).remove("version");
+    values(rules(doc)).add(intersection(branchOperand().without("version"), ontologyOperand().put("version", "latest")));
+    rules(doc).putArray("exclude").add(ontologyOperand().without("version"));
     Path archive = archive("vc-draft.zip", node(VC_ID, "1.0.0", DRAFT, null), doc);
 
     ValidationResult result = ValueConstraintImportValidator.validateResourceArchives(List.of(archive));
@@ -352,6 +408,10 @@ class MalformedArchiveTest {
     ObjectNode metadataOnly = element("1.7.0");
     ((ObjectNode) metadataOnly.get(ModelNodeNames.JSON_SCHEMA_PROPERTIES))
         .set(ModelNodeNames.JSON_LD_ID, boundField(ref(VC_ID, "1.0.0")));
+    ObjectNode unboundNested = element("1.6.0");
+    ((ObjectNode) unboundNested.get(ModelNodeNames.JSON_SCHEMA_PROPERTIES)).putObject("a/b")
+        .set(ModelNodeNames.JSON_SCHEMA_ITEMS, unboundField().set(ModelNodeNames.VALUE_CONSTRAINTS,
+            obj().set("exclude", obj().arrayNode().add(classOperand()))));
     ObjectNode unversioned = element("1.6.0");
     ((ObjectNode) unversioned.get(ModelNodeNames.JSON_SCHEMA_PROPERTIES)).set("child", boundField(ref(VC_ID, "1.0.0")));
     return Stream.of(
@@ -373,10 +433,12 @@ class MalformedArchiveTest {
             boundField(ref(VC_ID, "1.0.2147483647"))),
         Arguments.of("schema with value-constraint binding at / requires schema:schemaVersion '1.7.0'", "field",
             boundField(ref(VC_ID, "1.0.0")).put("schema:schemaVersion", "1.6.0")),
-        Arguments.of("unsupported composite '_valueConstraints.values' at /", "field",
+        Arguments.of("unbound field at / must not carry '_valueConstraints.values'", "field",
             unboundField().set(ModelNodeNames.VALUE_CONSTRAINTS, obj().set("values", obj().arrayNode()))),
-        Arguments.of("unsupported composite '_valueConstraints.exclude' at /", "field",
+        Arguments.of("unbound field at / must not carry '_valueConstraints.exclude'", "field",
             unboundField().set(ModelNodeNames.VALUE_CONSTRAINTS, obj().set("exclude", obj().arrayNode()))),
+        Arguments.of("unbound field at /properties/a~1b/items must not carry '_valueConstraints.exclude'", "element",
+            unboundNested),
         Arguments.of("bound field at /properties/a~1b/items references missing value constraint '" + VC_ABSENT_ID + "'",
             "element", nested),
         Arguments.of("unbound schema at / must not declare schema:schemaVersion '1.7.0'", "element", metadataOnly),
@@ -521,21 +583,45 @@ class MalformedArchiveTest {
     return doc;
   }
 
+  /** A flat coded definition: a pinned branch, an unpinned class and a pinned ontology, in that order. */
   private static ObjectNode codedDoc(String id, String status) {
     ObjectNode doc = envelope(id, "Epithelial cell types", "1.0.0", status);
     ObjectNode rules = doc.putObject(ModelNodeNames.VALUE_CONSTRAINTS).put("datatype", "iri");
-    ArrayNode values = rules.putArray("values");
-    values.addObject().put("type", "branch").put("sourceAcronym", "CL").put("sourceName", "Cell Ontology")
+    rules.putArray("values").add(branchOperand()).add(classOperand()).add(ontologyOperand());
+    return doc;
+  }
+
+  private static ObjectNode branchOperand() {
+    ObjectNode branch = obj().put("type", "branch").put("sourceAcronym", "CL").put("sourceName", "Cell Ontology")
         .put("sourceSystem", "bioportal").put("termBaseIri", "http://purl.obolibrary.org/obo/CL_0000066")
-        .put("termBaseLabel", "epithelial cell").put("termMaxDepth", 0)
-        .set("version", releasePin("a", "2026-07-01"));
-    values.addObject().put("type", "class").put("sourceAcronym", "CL")
+        .put("termBaseLabel", "epithelial cell").put("termMaxDepth", 0);
+    branch.set("version", releasePin("a", "2026-07-01"));
+    return branch;
+  }
+
+  private static ObjectNode classOperand() {
+    return obj().put("type", "class").put("sourceAcronym", "CL")
         .put("termIri", "http://purl.obolibrary.org/obo/CL_0000540").put("termType", "class").put("termLabel", "neuron");
-    ObjectNode ontology = values.addObject().put("type", "ontology").put("sourceAcronym", "DOID")
+  }
+
+  private static ObjectNode ontologyOperand() {
+    ObjectNode ontology = obj().put("type", "ontology").put("sourceAcronym", "DOID")
         .put("sourceName", "Human Disease Ontology").put("sourceUri", "https://data.bioontology.org/ontologies/DOID");
     ontology.set("version", releasePin("b", "2026-06-01"));
-    ontology.putArray("exclusions").add("http://purl.obolibrary.org/obo/DOID_4");
-    return doc;
+    return ontology;
+  }
+
+  private static ObjectNode intersection(ObjectNode... operands) {
+    ObjectNode intersection = obj().put("type", "intersection");
+    ArrayNode of = intersection.putArray("of");
+    for (ObjectNode operand : operands) {
+      of.add(operand);
+    }
+    return intersection;
+  }
+
+  private static ObjectNode reference(String id, String version) {
+    return obj().put("type", "reference").put("id", id).put("version", version);
   }
 
   private static ObjectNode releasePin(String hexDigit, String date) {
