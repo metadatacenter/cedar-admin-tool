@@ -7,6 +7,9 @@ import org.bson.Document;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.metadatacenter.admin.util.AdminOutput;
+import org.metadatacenter.admin.util.TaskExecutor;
+import org.metadatacenter.admin.util.TaskRegistry;
+import org.metadatacenter.server.dao.mongodb.GenericLDDaoMongoDB;
 import org.metadatacenter.bridge.CedarDataServices;
 import org.metadatacenter.config.CedarConfig;
 import org.metadatacenter.config.environment.CedarEnvironmentVariableProvider;
@@ -54,6 +57,31 @@ class ArtifactServerInitDBTest {
     return collection.listIndexes().into(new ArrayList<>()).stream()
         .anyMatch(candidate -> new Document("@id", 1).equals(candidate.get("key", Document.class))
             && candidate.getBoolean("unique", false));
+  }
+
+  @Test
+  void referenceUpgradeRequiresExplicitApplyAndLeavesInstancesAlone() {
+    var init = preparedTask();
+    var db = database(init);
+    var fields = db.getCollection(init.templateFieldsCollectionName);
+    var instances = db.getCollection(init.templateInstancesCollectionName);
+    String name = TaskRegistry.BACKFILL_VALUE_CONSTRAINT_REFERENCES;
+    String key = GenericLDDaoMongoDB.INTERNAL_REFERENCES_FIELD;
+    var field = new Document("@id", "backfill-field");
+    var instance = new Document("@id", "backfill-instance").append(key, new Document("@value", "answer"));
+    try {
+      fields.insertOne(field);
+      instances.insertOne(instance);
+      assertEquals(0, TaskExecutor.executeOneTask(init.cedarConfig, name, init.out, new String[]{name}));
+      assertEquals(-1, TaskExecutor.executeOneTask(init.cedarConfig, name, init.out, new String[]{name, "--aply"}));
+      assertEquals(field, fields.find(field).first());
+      assertEquals(0, TaskExecutor.executeOneTask(init.cedarConfig, name, init.out, new String[]{name, "--apply"}));
+      assertEquals(new Document(field).append(key, List.of()), fields.find(field).first());
+      assertEquals(instance, instances.find(instance).first());
+    } finally {
+      fields.deleteOne(field);
+      instances.deleteOne(instance);
+    }
   }
 
   @Test

@@ -14,6 +14,10 @@ Keep definition and binding writes disabled during the upgrade. Back up both sto
    add missing unique `@id` indexes. A partial unique index on `pav:previousVersion` in the value
    constraint collection prevents two drafts from claiming one predecessor. Initial drafts have no
    predecessor. Resolve duplicate links and incompatible indexes before retrying.
+   On existing stores, run `cedarat artifactServer-backfillValueConstraintReferences` to
+   count missing reference lists and unreadable documents. Add `--apply` to index unchanged
+   revisions in batches. Repeat the report until both counts are zero. Inspect unreadable
+   documents separately. The command keeps their full scan fallback and skips instances.
 2. Run `cedarat userProfile-upgradeValueConstraintPermissions` to count eligible accounts.
    Add `--apply` to grant each existing template creator the value constraint permissions
    corresponding to their current field permissions. Repeat the report to verify zero pending
