@@ -8,16 +8,18 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.metadatacenter.admin.task.importexport.ImpexArtifactStores;
 import org.metadatacenter.admin.task.importexport.ImportExportConstants;
 import org.metadatacenter.admin.util.AdminOutput;
 import org.metadatacenter.bridge.CedarDataServices;
 import org.metadatacenter.config.CedarConfig;
-import org.metadatacenter.config.MongoConfig;
 import org.metadatacenter.config.environment.CedarEnvironmentVariableProvider;
 import org.metadatacenter.id.CedarFolderId;
 import org.metadatacenter.id.CedarTemplateId;
+import org.metadatacenter.id.CedarTemplateInstanceId;
 import org.metadatacenter.id.CedarUntypedArtifactId;
 import org.metadatacenter.id.CedarUntypedSchemaArtifactId;
+import org.metadatacenter.id.CedarValueConstraintId;
 import org.metadatacenter.model.CedarResourceType;
 import org.metadatacenter.model.SystemComponent;
 import org.metadatacenter.model.folderserver.basic.FolderServerArtifact;
@@ -27,13 +29,19 @@ import org.metadatacenter.model.folderserver.basic.FolderServerFolder;
 import org.metadatacenter.model.folderserver.basic.FolderServerInstance;
 import org.metadatacenter.model.folderserver.basic.FolderServerSchemaArtifact;
 import org.metadatacenter.model.folderserver.basic.FolderServerTemplate;
+import org.metadatacenter.model.folderserver.basic.FolderServerValueConstraint;
 import org.metadatacenter.rest.context.CedarRequestContext;
 import org.metadatacenter.rest.context.CedarRequestContextFactory;
 import org.metadatacenter.server.FolderServiceSession;
+import org.metadatacenter.server.security.model.permission.resource.ResourcePermissionUser;
+import org.metadatacenter.server.security.model.permission.resource.ResourcePermissionUserPermissionPair;
+import org.metadatacenter.server.security.model.permission.resource.ResourcePermissionsRequest;
+import org.metadatacenter.server.security.model.permission.resource.ResourceRole;
 import org.metadatacenter.server.service.mongodb.TemplateElementServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateFieldServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateInstanceServiceMongoDB;
 import org.metadatacenter.server.service.mongodb.TemplateServiceMongoDB;
+import org.metadatacenter.server.service.mongodb.ValueConstraintServiceMongoDB;
 import org.metadatacenter.util.json.JsonMapper;
 import org.metadatacenter.util.test.TestAuthUtil;
 import org.metadatacenter.server.neo4j.Neo4jConfig;
@@ -60,6 +68,7 @@ import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -81,6 +90,7 @@ class ImpexRoundTripTest {
   private static TemplateFieldServiceMongoDB fields;
   private static TemplateElementServiceMongoDB elements;
   private static TemplateInstanceServiceMongoDB instances;
+  private static ValueConstraintServiceMongoDB valueConstraints;
 
   @BeforeAll
   static void startTheStores() throws Exception {
@@ -89,15 +99,14 @@ class ImpexRoundTripTest {
     cedarConfig = CedarConfig.getInstance(CedarEnvironmentVariableProvider.getFor(SystemComponent.ADMIN_TOOL));
     CedarDataServices.initializeMongoClientFactoryForDocuments(cedarConfig.getArtifactServerConfig().getMongoConnection());
     MongoClient client = CedarDataServices.getInstance().getMongoClientFactoryForDocuments().getClient();
-    MongoConfig store = cedarConfig.getArtifactServerConfig();
-    templates = new TemplateServiceMongoDB(client, store.getDatabaseName(),
-        store.getMongoCollectionName(CedarResourceType.TEMPLATE));
-    fields = new TemplateFieldServiceMongoDB(client, store.getDatabaseName(),
-        store.getMongoCollectionName(CedarResourceType.FIELD));
-    elements = new TemplateElementServiceMongoDB(client, store.getDatabaseName(),
-        store.getMongoCollectionName(CedarResourceType.ELEMENT));
-    instances = new TemplateInstanceServiceMongoDB(client, store.getDatabaseName(),
-        store.getMongoCollectionName(CedarResourceType.INSTANCE));
+    // The fixtures are written through the guarded services impex-importAll restores with, so a bound field is
+    // accepted only once the exact published revision it references is stored.
+    ImpexArtifactStores stores = ImpexArtifactStores.open(client, cedarConfig.getArtifactServerConfig());
+    templates = stores.templates();
+    fields = stores.fields();
+    elements = stores.elements();
+    instances = stores.instances();
+    valueConstraints = stores.valueConstraints();
   }
 
   @Test
@@ -121,11 +130,52 @@ class ImpexRoundTripTest {
     template.setDerivedFrom(CedarUntypedArtifactId.build(earlierId));
     String templateId = artifact(folders, folderId, template, CedarResourceType.TEMPLATE, "Round Trip Template");
     String instanceId = instance(folders, folderId, templateId, "Round Trip Instance");
-    fields.createTemplateField(document(fieldId, "Round Trip Field"));
+    String valueConstraintId = artifact(folders, folderId, new FolderServerValueConstraint(),
+        CedarResourceType.VALUE_CONSTRAINT, "Round Trip Value Constraint", "1.2.2", "bibo:published", true, false, true);
+    FolderServerValueConstraint successorVc = new FolderServerValueConstraint();
+    successorVc.setPreviousVersion(CedarUntypedSchemaArtifactId.build(valueConstraintId));
+    String successorVcId = artifact(folders, folderId, successorVc,
+        CedarResourceType.VALUE_CONSTRAINT, "Round Trip Value Constraint Draft", "1.3.0", "bibo:draft", true, true, false);
+    String boundFieldId = artifact(folders, folderId, new FolderServerField(), CedarResourceType.FIELD,
+        "Round Trip Bound Field");
+    // A predecessor is stored before its successor, and a revision before the field that references it.
+    valueConstraints.createValueConstraintWithRevision(
+        valueConstraintDocument(valueConstraintId, "Round Trip Value Constraint", "1.2.2", "bibo:published", null));
+    valueConstraints.createValueConstraintWithRevision(
+        valueConstraintDocument(successorVcId, "Round Trip Value Constraint Draft", "1.3.0", "bibo:draft", valueConstraintId));
+    // Legacy value sets have no standalone reference or version pin. Restore must leave them that way.
+    ObjectNode legacy = document(fieldId, "Round Trip Field");
+    legacy.put("@type", CedarResourceType.AtType.FIELD);
+    legacy.put("schema:schemaVersion", "1.6.0");
+    legacy.putObject("_ui").put("inputType", "textfield");
+    legacy.putObject("properties").putObject("@id").put("type", "string");
+    legacy.putObject("_valueConstraints").putArray("valueSets").addObject()
+        .put("vsCollection", "CADSR-VS").put("uri", "https://cadsr.example.org/vs/1")
+        .put("name", "Example Value Set").put("numTerms", 2);
+    fields.createTemplateField(legacy.deepCopy());
+    fields.createTemplateField(boundTextFieldDocument(boundFieldId, "Round Trip Bound Field", valueConstraintId, "1.2.2"));
     elements.createTemplateElement(document(elementId, "Round Trip Element"));
     templates.createTemplate(document(earlierId, "Round Trip Template, Earlier"));
-    templates.createTemplate(document(templateId, "Round Trip Template"));
-    instances.createTemplateInstance(document(instanceId, "Round Trip Instance"));
+    ObjectNode schema = document(templateId, "Round Trip Template");
+    schema.putObject("properties").set("Indicator", legacy.deepCopy());
+    templates.createTemplate(schema);
+    ObjectNode answer = document(instanceId, "Round Trip Instance");
+    answer.put("schema:isBasedOn", templateId);
+    answer.putObject("Indicator").put("@id", "https://cadsr.example.org/term/1").put("rdfs:label", "Yes");
+    instances.createTemplateInstance(answer.deepCopy());
+
+    var vc = CedarValueConstraintId.build(valueConstraintId);
+    var owner = CedarDataServices.getInstance().getResourcePermissionServiceSession(user1);
+    var user2 = TestAuthUtil.getTestUser2(cedarConfig);
+    var viewer = CedarDataServices.getInstance().getResourcePermissionServiceSession(
+        CedarRequestContextFactory.fromUser(user2));
+    var acl = new ResourcePermissionsRequest();
+    acl.setOwner(new ResourcePermissionUser(TestAuthUtil.getTestUser1(cedarConfig).getId()));
+    acl.getUserPermissions().add(new ResourcePermissionUserPermissionPair(
+        new ResourcePermissionUser(user2.getId()), ResourceRole.VIEWER));
+    assertFalse(owner.updateResourcePermissions(vc, acl).isError());
+    assertEquals(ResourceRole.VIEWER, viewer.getResourceAuthority(vc).role());
+    var exportedCounts = documentCounts();
     CedarDataServices.getInstance().getGroupServiceSession(user1).createGroup("Round Trippers", "A group to keep");
 
     Path exportDir = Path.of(cedarConfig.getImportExportConfig().getExportDir());
@@ -133,13 +183,20 @@ class ImpexRoundTripTest {
     FileUtils.deleteDirectory(importDir.toFile());
     export();
     FileUtils.moveDirectory(exportDir.toFile(), importDir.toFile());
-    Map<String, CedarResourceType> exported = Map.of(fieldId, CedarResourceType.FIELD, elementId,
-        CedarResourceType.ELEMENT, templateId, CedarResourceType.TEMPLATE, instanceId, CedarResourceType.INSTANCE);
+    Map<String, CedarResourceType> exported = Map.of(fieldId, CedarResourceType.FIELD, boundFieldId, CedarResourceType.FIELD,
+        elementId, CedarResourceType.ELEMENT, templateId, CedarResourceType.TEMPLATE, instanceId, CedarResourceType.INSTANCE,
+        valueConstraintId, CedarResourceType.VALUE_CONSTRAINT, successorVcId, CedarResourceType.VALUE_CONSTRAINT);
     exported.forEach((id, type) -> archiveOf(importDir.resolve("resources"), cedarConfig.getLinkedDataUtil().getUUID(id, type)));
 
     // The installation changes between the export and the import, so an import that restores nothing, or that keeps
     // what the export does not hold, leaves a difference: the template loses its node and document, and a folder and
     // an instance document the export never saw are added.
+    acl.getUserPermissions().clear();
+    assertFalse(owner.updateResourcePermissions(vc, acl).isError());
+    assertNull(viewer.getResourceAuthority(vc).role());
+    // Remove the dependent answer first. Restore must bring back both its node and coded value.
+    assertTrue(folders.deleteResourceById(CedarTemplateInstanceId.build(instanceId)));
+    instances.deleteTemplateInstance(instanceId);
     assertTrue(folders.deleteResourceById(CedarTemplateId.build(templateId)), "the template's node is deleted");
     templates.deleteTemplate(templateId);
     FolderServerFolder stray = new FolderServerFolder();
@@ -149,21 +206,61 @@ class ImpexRoundTripTest {
     folders.createFolderAsChildOfId(stray, folders.findHomeFolderOf().getResourceId(), strayFolderId);
     String strayInstanceId = cedarConfig.getLinkedDataUtil().buildNewLinkedDataId(CedarResourceType.INSTANCE);
     instances.createTemplateInstance(document(strayInstanceId, "Stray Instance"));
+    String strayValueConstraintId = cedarConfig.getLinkedDataUtil().buildNewLinkedDataId(CedarResourceType.VALUE_CONSTRAINT);
+    valueConstraints.createValueConstraintWithRevision(
+        valueConstraintDocument(strayValueConstraintId, "Stray Value Constraint"));
 
-    Console.Run<Integer> imported = Console.run(() -> {
-      ImpexImportAll task = new ImpexImportAll();
-      task.setArguments(new String[]{"impex-importAll"});
-      task.injectConfig(cedarConfig);
-      task.setOutput(new AdminOutput());
-      task.init();
-      return task.execute();
-    }, AbstractCedarAdminTask.CONFIRM);
+    // Remove only the predecessor index in this disposable embedded store. The refused import
+    // must leave even the stray folder and document intact. Then restore the index and try again.
+    var config = cedarConfig.getArtifactServerConfig();
+    var definitions = CedarDataServices.getInstance().getMongoClientFactoryForDocuments().getClient()
+        .getDatabase(config.getDatabaseName()).getCollection(config.getMongoCollectionName(CedarResourceType.VALUE_CONSTRAINT));
+    org.bson.Document predecessor = new org.bson.Document("pav:previousVersion", 1);
+    definitions.dropIndex(predecessor);
+    try {
+      Console.Run<Integer> refused = restore();
+      assertEquals(-1, refused.result(), refused.printed());
+      assertTrue(refused.printed().contains("successor index is unavailable"), refused.printed());
+      assertNotNull(folders.findFolderById(strayFolderId));
+      assertNotNull(valueConstraints.findValueConstraint(strayValueConstraintId));
+    } finally {
+      definitions.createIndex(predecessor, new com.mongodb.client.model.IndexOptions().unique(true)
+          .partialFilterExpression(new org.bson.Document("pav:previousVersion", new org.bson.Document("$type", "string"))));
+    }
+    Console.Run<Integer> imported = restore();
     assertEquals(0, imported.result(), imported.printed());
+    assertTrue(imported.printed().contains("Restored ") && imported.printed().contains("bound fields verified"),
+        imported.printed());
+    assertTrue(imported.printed().contains("Not restored by impex-importAll:"), imported.printed());
+    assertEquals(exportedCounts, documentCounts(), "every collection returns to its exported size");
+    assertEquals(ResourceRole.VIEWER, viewer.getResourceAuthority(vc).role());
+    var materialized = owner.getResourceMaterializedPermission(vc);
+    assertNotNull(materialized);
+    assertEquals(ResourceRole.VIEWER, materialized.getUserRoles().get(user2.getId()));
+    assertNull(viewer.getResourceAuthority(CedarValueConstraintId.build(successorVcId)).role());
+    JsonNode restoredLegacy = fields.findTemplateField(fieldId);
+    assertEquals(legacy.get("_valueConstraints"), restoredLegacy.get("_valueConstraints"));
+    assertNull(restoredLegacy.get("_valueConstraintRef"));
+    assertNotNull(folders.findArtifactById(CedarTemplateInstanceId.build(instanceId)));
+    assertEquals(answer.get("Indicator"), instances.findTemplateInstance(instanceId).get("Indicator"));
     assertNotNull(templates.findTemplate(templateId), "the import restores the template's document");
     assertNotNull(folders.findArtifactById(CedarTemplateId.build(templateId)), "the import restores the template's node");
+    assertNotNull(valueConstraints.findValueConstraint(valueConstraintId),
+        "the import restores the value constraint's document");
+    assertNotNull(valueConstraints.findValueConstraint(successorVcId),
+        "the import restores the successor value constraint's document");
+    assertNotNull(folders.findArtifactById(CedarValueConstraintId.build(valueConstraintId)),
+        "the import restores the value constraint's node");
+    JsonNode restoredBoundField = fields.findTemplateField(boundFieldId);
+    assertNotNull(restoredBoundField, "the import restores the bound field's document");
+    assertEquals(valueConstraintId, restoredBoundField.path("_valueConstraintRef").path("id").asText());
+    assertEquals("1.2.2", restoredBoundField.path("_valueConstraintRef").path("version").asText());
+    assertEquals("^SP-[A-Z0-9]+$", restoredBoundField.path("_valueConstraints").path("regex").asText());
     assertNull(folders.findFolderById(strayFolderId), "the import removes a folder the export does not hold");
     assertNull(instances.findTemplateInstance(strayInstanceId),
         "the import removes an instance document the export does not hold");
+    assertNull(valueConstraints.findValueConstraint(strayValueConstraintId),
+        "the import removes a value constraint document the export does not hold");
 
     export();
     Map<String, Map<String, JsonNode>> before = read(importDir);
@@ -330,6 +427,119 @@ class ImpexRoundTripTest {
     }
   }
 
+  /**
+   * A bound field whose referenced value constraint is missing from the export is refused before anything is wiped.
+   */
+  @Test
+  void aBoundFieldWithAMissingValueConstraintDependencyIsRefusedBeforeAnythingChanges() throws Exception {
+    CedarRequestContext user1 = CedarRequestContextFactory.fromUser(TestAuthUtil.getTestUser1(cedarConfig));
+    FolderServiceSession folders = CedarDataServices.getInstance().getFolderServiceSession(user1);
+    FolderServerFolder folder = new FolderServerFolder();
+    folder.setName("Missing Dependency Import");
+    folder.setDescription("Exported by ImpexRoundTripTest");
+    CedarFolderId folderId = cedarConfig.getLinkedDataUtil().buildNewLinkedDataIdObject(CedarFolderId.class);
+    folders.createFolderAsChildOfId(folder, folders.findHomeFolderOf().getResourceId(), folderId);
+    String vcId = artifact(folders, folderId, new FolderServerValueConstraint(),
+        CedarResourceType.VALUE_CONSTRAINT, "Missing Dependency VC", "1.0.0", "bibo:published", true, false, true);
+    String boundFieldId = artifact(folders, folderId, new FolderServerField(), CedarResourceType.FIELD,
+        "Bound Field Missing Dependency");
+    valueConstraints.createValueConstraintWithRevision(
+        valueConstraintDocument(vcId, "Missing Dependency VC", "1.0.0", "bibo:published", null));
+    fields.createTemplateField(boundTextFieldDocument(boundFieldId, "Bound Field Missing Dependency", vcId, "1.0.0"));
+
+    Path exportDir = Path.of(cedarConfig.getImportExportConfig().getExportDir());
+    Path importDir = Path.of(cedarConfig.getImportExportConfig().getImportDir());
+    FileUtils.deleteDirectory(importDir.toFile());
+    export();
+    FileUtils.moveDirectory(exportDir.toFile(), importDir.toFile());
+    Path vcArchive = archiveOf(importDir.resolve("resources"),
+        cedarConfig.getLinkedDataUtil().getUUID(vcId, CedarResourceType.VALUE_CONSTRAINT));
+    Files.delete(vcArchive);
+
+    Console.Run<Integer> refused = Console.run(() -> {
+      ImpexImportAll task = new ImpexImportAll();
+      task.setArguments(new String[]{"impex-importAll"});
+      task.injectConfig(cedarConfig);
+      task.setOutput(new AdminOutput());
+      task.init();
+      return task.execute();
+    });
+
+    assertEquals(-1, refused.result(), refused.printed());
+    assertTrue(refused.printed().contains("missing value constraint"), refused.printed());
+    assertTrue(refused.printed().contains("Nothing was changed."), refused.printed());
+    assertNotNull(valueConstraints.findValueConstraint(vcId), "the artifact store is untouched");
+    assertNotNull(fields.findTemplateField(boundFieldId), "the bound field is untouched");
+  }
+
+  /**
+   * A bound field whose stored effective rules do not match the referenced value constraint is refused before
+   * anything is wiped, rather than silently dropping or altering the binding.
+   */
+  @Test
+  void aBoundFieldWithTamperedEffectiveRulesIsRefusedBeforeAnythingChanges() throws Exception {
+    CedarRequestContext user1 = CedarRequestContextFactory.fromUser(TestAuthUtil.getTestUser1(cedarConfig));
+    FolderServiceSession folders = CedarDataServices.getInstance().getFolderServiceSession(user1);
+    FolderServerFolder folder = new FolderServerFolder();
+    folder.setName("Tampered Snapshot Import");
+    folder.setDescription("Exported by ImpexRoundTripTest");
+    CedarFolderId folderId = cedarConfig.getLinkedDataUtil().buildNewLinkedDataIdObject(CedarFolderId.class);
+    folders.createFolderAsChildOfId(folder, folders.findHomeFolderOf().getResourceId(), folderId);
+    String vcId = artifact(folders, folderId, new FolderServerValueConstraint(),
+        CedarResourceType.VALUE_CONSTRAINT, "Tampered Snapshot VC", "1.0.0", "bibo:published", true, false, true);
+    String boundFieldId = artifact(folders, folderId, new FolderServerField(), CedarResourceType.FIELD,
+        "Tampered Bound Field");
+    valueConstraints.createValueConstraintWithRevision(
+        valueConstraintDocument(vcId, "Tampered Snapshot VC", "1.0.0", "bibo:published", null));
+    fields.createTemplateField(boundTextFieldDocument(boundFieldId, "Tampered Bound Field", vcId, "1.0.0"));
+
+    Path exportDir = Path.of(cedarConfig.getImportExportConfig().getExportDir());
+    Path importDir = Path.of(cedarConfig.getImportExportConfig().getImportDir());
+    FileUtils.deleteDirectory(importDir.toFile());
+    export();
+    FileUtils.moveDirectory(exportDir.toFile(), importDir.toFile());
+    Path fieldArchive = archiveOf(importDir.resolve("resources"),
+        cedarConfig.getLinkedDataUtil().getUUID(boundFieldId, CedarResourceType.FIELD));
+    replaceContent(fieldArchive, content -> ((ObjectNode) content.get("_valueConstraints")).put("minLength", 1));
+
+    Console.Run<Integer> refused = Console.run(() -> {
+      ImpexImportAll task = new ImpexImportAll();
+      task.setArguments(new String[]{"impex-importAll"});
+      task.injectConfig(cedarConfig);
+      task.setOutput(new AdminOutput());
+      task.init();
+      return task.execute();
+    });
+
+    assertEquals(-1, refused.result(), refused.printed());
+    assertTrue(refused.printed().contains("bound text field effective rules"), refused.printed());
+    assertTrue(refused.printed().contains("Nothing was changed."), refused.printed());
+    assertNotNull(fields.findTemplateField(boundFieldId), "the artifact store is untouched");
+  }
+
+  private static Console.Run<Integer> restore() throws Exception {
+    return Console.run(() -> {
+      ImpexImportAll task = new ImpexImportAll();
+      task.setArguments(new String[]{"impex-importAll"});
+      task.injectConfig(cedarConfig);
+      task.setOutput(new AdminOutput());
+      task.init();
+      return task.execute();
+    }, AbstractCedarAdminTask.CONFIRM);
+  }
+
+  private static Map<CedarResourceType, Long> documentCounts() {
+    var config = cedarConfig.getArtifactServerConfig();
+    var db = CedarDataServices.getInstance().getMongoClientFactoryForDocuments().getClient()
+        .getDatabase(config.getDatabaseName());
+    Map<CedarResourceType, Long> counts = new java.util.EnumMap<>(CedarResourceType.class);
+    for (var type : List.of(CedarResourceType.FIELD, CedarResourceType.ELEMENT, CedarResourceType.TEMPLATE,
+        CedarResourceType.INSTANCE, CedarResourceType.VALUE_CONSTRAINT)) {
+      counts.put(type, db.getCollection(config.getMongoCollectionName(type)).countDocuments());
+    }
+    return counts;
+  }
+
   private static void export() throws Exception {
     FileUtils.deleteDirectory(Path.of(cedarConfig.getImportExportConfig().getExportDir()).toFile());
     ImpexExportAll export = new ImpexExportAll();
@@ -340,8 +550,8 @@ class ImpexRoundTripTest {
     assertEquals(0, (int) Console.run(export::execute).result());
   }
 
-  /** Each archive's parts, by its path within the export; arcs are compared as a set, as their order is not kept. */
-  private static Map<String, Map<String, JsonNode>> read(Path dir) throws Exception {
+  /** Compare all archive parts by their actual identities, including category provenance. */
+  static Map<String, Map<String, JsonNode>> read(Path dir) throws Exception {
     Map<String, Map<String, JsonNode>> archives = new TreeMap<>();
     List<Path> zips;
     try (Stream<Path> files = Files.walk(dir)) {
@@ -392,16 +602,42 @@ class ImpexRoundTripTest {
     }
   }
 
+  private static void replaceContent(Path archive, java.util.function.Consumer<ObjectNode> mutator) throws Exception {
+    Map<String, byte[]> parts = new TreeMap<>();
+    try (ZipFile file = new ZipFile(archive.toFile())) {
+      for (var entry : Collections.list(file.entries())) {
+        parts.put(entry.getName(), file.getInputStream(entry).readAllBytes());
+      }
+    }
+    ObjectNode content = (ObjectNode) JsonMapper.STRICT_MAPPER.readTree(parts.get(ImportExportConstants.CONTENT_SUFFIX));
+    mutator.accept(content);
+    parts.put(ImportExportConstants.CONTENT_SUFFIX,
+        JsonMapper.STRICT_MAPPER.writeValueAsString(content).getBytes(StandardCharsets.UTF_8));
+    try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(archive))) {
+      for (Map.Entry<String, byte[]> part : parts.entrySet()) {
+        zip.putNextEntry(new ZipEntry(part.getKey()));
+        zip.write(part.getValue());
+        zip.closeEntry();
+      }
+    }
+  }
+
   private static String artifact(FolderServiceSession folders, CedarFolderId parent, FolderServerSchemaArtifact artifact,
                                  CedarResourceType type, String name) {
+    return artifact(folders, parent, artifact, type, name, "1.0.0", "bibo:draft", true, true, false);
+  }
+
+  private static String artifact(FolderServiceSession folders, CedarFolderId parent, FolderServerSchemaArtifact artifact,
+                                 CedarResourceType type, String name, String version, String status,
+                                 boolean latest, boolean latestDraft, boolean latestPublished) {
     artifact.setId(cedarConfig.getLinkedDataUtil().buildNewLinkedDataId(type));
     artifact.setName(name);
     artifact.setDescription("Exported and imported by ImpexRoundTripTest");
-    artifact.setVersion("1.0.0");
-    artifact.setPublicationStatus("bibo:draft");
-    artifact.setLatestVersion(true);
-    artifact.setLatestDraftVersion(true);
-    artifact.setLatestPublishedVersion(false);
+    artifact.setVersion(version);
+    artifact.setPublicationStatus(status);
+    artifact.setLatestVersion(latest);
+    artifact.setLatestDraftVersion(latestDraft);
+    artifact.setLatestPublishedVersion(latestPublished);
     FolderServerArtifact created = folders.createResourceAsChildOfId(artifact, parent);
     return created.getId();
   }
@@ -415,10 +651,56 @@ class ImpexRoundTripTest {
     return folders.createResourceAsChildOfId(instance, parent).getId();
   }
 
-  private static JsonNode document(String id, String name) {
+  private static ObjectNode document(String id, String name) {
     ObjectNode document = JsonMapper.STRICT_MAPPER.createObjectNode();
     document.put("@id", id);
     document.put("schema:name", name);
     return document;
+  }
+
+  private static JsonNode valueConstraintDocument(String id, String name) {
+    return valueConstraintDocument(id, name, "1.0.0", "bibo:draft", null);
+  }
+
+  private static JsonNode valueConstraintDocument(String id, String name, String version, String status,
+                                                  String previousVersion) {
+    ObjectNode document = JsonMapper.STRICT_MAPPER.createObjectNode();
+    document.put("@id", id);
+    document.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
+    document.putObject("@context");
+    document.put("schema:name", name);
+    document.put("schema:schemaVersion", "1.7.0");
+    document.put("pav:version", version);
+    document.put("bibo:status", status);
+    if (previousVersion != null) {
+      document.put("pav:previousVersion", previousVersion);
+    }
+    ObjectNode constraints = document.putObject("_valueConstraints");
+    constraints.put("datatype", "xsd:string");
+    constraints.put("minLength", 6);
+    constraints.put("maxLength", 16);
+    constraints.put("regex", "^SP-[A-Z0-9]+$");
+    return document;
+  }
+
+  private static JsonNode boundTextFieldDocument(String id, String name, String vcId, String vcVersion) {
+    ObjectNode field = JsonMapper.STRICT_MAPPER.createObjectNode();
+    field.put("@id", id);
+    field.put("@type", CedarResourceType.AtType.FIELD);
+    field.put("schema:name", name);
+    field.put("schema:schemaVersion", "1.7.0");
+    field.put("$schema", "http://json-schema.org/draft-04/schema#");
+    field.put("title", "Question");
+    field.put("schema:description", "An independently named question");
+    field.putObject("@context");
+    field.putObject("_ui").put("inputType", "textfield");
+    field.putObject("properties").putObject("@value").put("type", "string");
+    field.putObject("_valueConstraintRef").put("id", vcId).put("version", vcVersion);
+    ObjectNode constraints = field.putObject("_valueConstraints");
+    constraints.put("requiredValue", false);
+    constraints.put("minLength", 6);
+    constraints.put("maxLength", 16);
+    constraints.put("regex", "^SP-[A-Z0-9]+$");
+    return field;
   }
 }

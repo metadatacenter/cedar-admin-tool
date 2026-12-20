@@ -23,6 +23,7 @@ import org.metadatacenter.model.folderserver.basic.FolderServerFolder;
 import org.metadatacenter.model.folderserver.basic.FolderServerInstance;
 import org.metadatacenter.model.folderserver.basic.FolderServerSchemaArtifact;
 import org.metadatacenter.model.folderserver.basic.FolderServerTemplate;
+import org.metadatacenter.model.folderserver.basic.FolderServerValueConstraint;
 import org.metadatacenter.rest.context.CedarRequestContext;
 import org.metadatacenter.rest.context.CedarRequestContextFactory;
 import org.metadatacenter.server.FolderServiceSession;
@@ -133,6 +134,23 @@ class FolderPurgeContentTest {
     created.put(template, CedarResourceType.TEMPLATE);
     created.put(instance(folders, parent, template, prefix + " Instance"), CedarResourceType.INSTANCE);
     return created;
+  }
+
+  @Test
+  void aNestedValueConstraintStopsTheWholePurgeBeforeTheFirstDeletion() throws Exception {
+    FolderServiceSession folders = CedarDataServices.getInstance().getFolderServiceSession(user1);
+    CedarFolderId parent = folder(folders, folders.findHomeFolderOf().getResourceId(), "Purge guard");
+    String sibling = template(folders, parent, "Keep this template");
+    CedarFolderId child = folder(folders, parent, "Nested definitions");
+    String id = artifact(folders, child, new FolderServerValueConstraint(), CedarResourceType.VALUE_CONSTRAINT,
+        "Keep this constraint");
+
+    assertEquals(-5, purge(parent.getId(), true));
+    assertNotNull(folders.findArtifactById(CedarUntypedArtifactId.build(sibling)));
+    assertNotNull(templates.findTemplate(sibling));
+    assertNotNull(folders.findFolderById(child));
+    assertNotNull(folders.findArtifactById(CedarUntypedArtifactId.build(id)));
+    assertEquals(1, collection(CedarResourceType.VALUE_CONSTRAINT).countDocuments(new org.bson.Document("@id", id)));
   }
 
   @Test

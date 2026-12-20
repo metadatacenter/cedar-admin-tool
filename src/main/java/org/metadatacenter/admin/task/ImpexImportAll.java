@@ -7,67 +7,67 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
-import org.apache.commons.io.filefilter.DirectoryFileFilter;
-import org.apache.commons.io.filefilter.FileFileFilter;
+import org.apache.commons.io.FileUtils;
 import org.bson.BsonDocument;
 import org.bson.Document;
+import org.metadatacenter.admin.task.importexport.CategoryImportValidator;
+import org.metadatacenter.admin.task.importexport.CategoryRestorePlan;
+import org.metadatacenter.admin.task.importexport.CategoryRestorer;
+import org.metadatacenter.admin.task.importexport.ImpexArtifactStores;
 import org.metadatacenter.admin.task.importexport.ImportExportConstants;
+import org.metadatacenter.admin.task.importexport.ValueConstraintImportValidator;
 import org.metadatacenter.bridge.CedarDataServices;
+import org.metadatacenter.cedar.util.dw.ArtifactIdIndexProbe;
 import org.metadatacenter.config.MongoConfig;
 import org.metadatacenter.exception.security.CedarAccessException;
+import org.metadatacenter.id.CedarCategoryId;
+import org.metadatacenter.id.CedarUntypedArtifactId;
 import org.metadatacenter.id.CedarUntypedResourceId;
+import org.metadatacenter.id.CedarUserId;
 import org.metadatacenter.model.CedarResourceType;
 import org.metadatacenter.model.RelationLabel;
 import org.metadatacenter.model.folderserver.basic.FileSystemResource;
+import org.metadatacenter.model.folderserver.basic.FolderServerCategory;
 import org.metadatacenter.rest.context.CedarRequestContext;
 import org.metadatacenter.rest.context.CedarRequestContextFactory;
 import org.metadatacenter.server.AdminServiceSession;
+import org.metadatacenter.server.CategoryServiceSession;
 import org.metadatacenter.server.GraphServiceSession;
 import org.metadatacenter.server.neo4j.cypher.NodeProperty;
 import org.metadatacenter.server.security.model.user.CedarUser;
-import org.metadatacenter.server.service.*;
-import org.metadatacenter.server.service.mongodb.TemplateElementServiceMongoDB;
-import org.metadatacenter.server.service.mongodb.TemplateFieldServiceMongoDB;
-import org.metadatacenter.server.service.mongodb.TemplateInstanceServiceMongoDB;
-import org.metadatacenter.server.service.mongodb.TemplateServiceMongoDB;
 import org.metadatacenter.util.json.JsonMapper;
 
-import java.io.File;
-import java.io.FileFilter;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
-import java.util.function.Consumer;
-import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 public class ImpexImportAll extends AbstractNeo4JAccessTask {
 
   public static final String DEFAULT_SORT = "name";
 
-  private static final Set<CedarResourceType> IMPORTED_TYPES = EnumSet.of(CedarResourceType.FOLDER,
-      CedarResourceType.FIELD, CedarResourceType.ELEMENT, CedarResourceType.TEMPLATE, CedarResourceType.INSTANCE);
-
   private GraphServiceSession neo4jGraphSession;
   private ObjectMapper prettyMapper;
   private List<CedarResourceType> resourceTypeList;
   private List<String> sortList;
-  private static TemplateFieldService<String, JsonNode> templateFieldService;
-  private static TemplateElementService<String, JsonNode> templateElementService;
-  private static TemplateService<String, JsonNode> templateService;
-  private static TemplateInstanceService<String, JsonNode> templateInstanceService;
+  /** The artifact store's services, every bound-schema write checked by the value-constraint reference guard. */
+  private ImpexArtifactStores stores;
 
 
   /** The archives whose document the import could not write; any fails the import. */
   private List<String> documentsNotWritten;
 
+  /** The exported identifiers of the categories, whose arcs the category restore writes instead of the arc replay. */
+  private Set<String> categoryIds = java.util.Collections.emptySet();
+
   public ImpexImportAll() {
-    description.add("Imports users, groups, folders and resources from a directory structure");
+    description.add("Imports users, groups, categories, folders and resources from a directory structure");
     description.add("The import is executed using the cedar-admin user");
     description.add("The import source is the $CEDAR_HOME/import folder");
   }
@@ -81,36 +81,159 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
   public int execute() {
     String importDir = cedarConfig.getImportExportConfig().getImportDir();
     out.println("Import dir:=>" + importDir + "<=");
-    Path importPath = Paths.get(importDir);
+    Path staged = null;
+    try {
+      staged = Files.createTempDirectory("cedar-import-");
+      stageExport(Paths.get(importDir), staged);
+      return restore(staged, importDir);
+    } catch (IOException e) {
+      out.error("Cannot stage export " + importDir + ": " + e.getMessage() + ". Nothing was changed.");
+      return -1;
+    } finally {
+      if (staged != null) {
+        try {
+          FileUtils.deleteDirectory(staged.toFile());
+        } catch (IOException e) {
+          out.warn("Could not remove private export copy " + staged + ": " + e.getMessage());
+        }
+      }
+    }
+  }
+
+  // Validate and restore the same private copy, even if the original export changes during confirmation.
+  static void stageExport(Path source, Path staged) throws IOException {
+    for (String name : List.of("users", "groups", "resources", ImportExportConstants.CATEGORIES_DIR,
+        ImportExportConstants.MANIFEST_FILE)) {
+      Path entry = source.resolve(name);
+      if (Files.notExists(entry, LinkOption.NOFOLLOW_LINKS)) {
+        continue;
+      }
+      try (var paths = Files.walk(entry)) {
+        var iterator = paths.iterator();
+        while (iterator.hasNext()) {
+          Path path = iterator.next();
+          if (Files.isSymbolicLink(path) || !(Files.isDirectory(path) || Files.isRegularFile(path))) {
+            throw new IOException("Unsupported export entry " + path);
+          }
+          Files.copy(path, staged.resolve(source.relativize(path)));
+        }
+      } catch (java.io.UncheckedIOException e) {
+        throw e.getCause();
+      }
+    }
+  }
+
+  private int restore(Path importPath, String importDir) {
     Path userImportPath = importPath.resolve("users");
     Path groupImportPath = importPath.resolve("groups");
     Path resourceImportPath = importPath.resolve("resources");
 
+    // Operator diagnostics name the original export, which remains after the private copy is removed.
+    Path source = Paths.get(importDir);
+    java.util.function.Consumer<String> report = message -> out.error(message.replace(importPath.toString(), source.toString()));
+    List<Path> userArchives = collectArchives(userImportPath);
+    List<Path> groupArchives = collectArchives(groupImportPath);
+    List<Path> resourceArchives = collectArchives(resourceImportPath);
+
     // The import acts throughout as the export's administrator, recognized by the configured API key, so it needs an
     // administrator neither in the graph it replaces nor in the one it builds.
-    CedarRequestContext administrator = exportedAdministrator(userImportPath);
+    CedarRequestContext administrator;
+    try {
+      administrator = exportedAdministrator(userArchives);
+    } catch (IllegalStateException e) {
+      report.accept(e.getMessage() + ". Nothing was changed.");
+      return -1;
+    }
     if (administrator == null) {
       out.error("The import holds no user with the configured administrator's API key. Nothing was changed.");
       return -1;
     }
 
-    // The import empties both stores before it reads an artifact's archive, so an archive it cannot complete would
-    // stop it with the installation half rebuilt. Every resource archive is therefore read first.
-    List<String> incomplete = new ArrayList<>();
-    processFolder(resourceImportPath, p -> {
-      String reason = whyIncomplete(p);
+    // The import empties both stores before it reads an artifact's archive, so every archive, standalone
+    // value constraint, predecessor chain, bound-field reference and effective rule snapshot is validated first.
+    List<String> auxiliaryErrors = new ArrayList<>();
+    for (Path p : userArchives) {
+      String reason = ValueConstraintImportValidator.validateAuxiliaryArchive(p, true);
       if (reason != null) {
-        incomplete.add(p + ": " + reason);
+        auxiliaryErrors.add(reason);
       }
-    });
-    if (!incomplete.isEmpty()) {
-      incomplete.forEach(out::error);
-      out.error((incomplete.size() == 1 ? "1 resource archive cannot" : incomplete.size() + " resource archives cannot")
-          + " be imported. Nothing was changed.");
+    }
+    for (Path p : groupArchives) {
+      String reason = ValueConstraintImportValidator.validateAuxiliaryArchive(p, false);
+      if (reason != null) {
+        auxiliaryErrors.add(reason);
+      }
+    }
+
+    ValueConstraintImportValidator.ValidationResult validation =
+        ValueConstraintImportValidator.validateResourceArchives(resourceArchives);
+    // The category tree, its roles and its assignments are checked against the users, groups and artifacts in the
+    // export, so a damaged category export refuses the import rather than being skipped or restored in part.
+    List<Path> categoryArchives = collectArchives(importPath.resolve(ImportExportConstants.CATEGORIES_DIR));
+    CategoryRestorePlan categoryPlan = CategoryImportValidator.validate(importPath, categoryArchives, userArchives,
+        groupArchives, resourceArchives);
+    if (!auxiliaryErrors.isEmpty() || !validation.isValid() || !categoryPlan.isValid()) {
+      auxiliaryErrors.forEach(report);
+      validation.errors().forEach(report);
+      categoryPlan.errors().forEach(report);
+      int resourceErrorCount = validation.errors().size();
+      int categoryErrorCount = categoryPlan.errors().size();
+      if (resourceErrorCount > 0) {
+        out.error((resourceErrorCount == 1 ? "1 resource archive cannot" : resourceErrorCount + " resource archives cannot")
+            + " be imported. Nothing was changed.");
+      } else if (!auxiliaryErrors.isEmpty()) {
+        out.error((auxiliaryErrors.size() == 1 ? "1 user or group archive cannot"
+            : auxiliaryErrors.size() + " user or group archives cannot") + " be imported. Nothing was changed.");
+      } else {
+        out.error((categoryErrorCount == 1 ? "1 category problem prevents" : categoryErrorCount
+            + " category problems prevent") + " the import. Nothing was changed.");
+      }
+      return -1;
+    }
+    categoryIds = categoryPlan.categoryIds();
+
+    // Every collection is emptied before anything is written, so all five must be configured, even for an export
+    // made before value constraints existed. Opening the stores here also builds the reference guard before the
+    // wipe, so a store that cannot be opened refuses the import while both stores are intact.
+    MongoConfig artifactServerConfig = cedarConfig.getArtifactServerConfig();
+    String mongoDatabaseName = artifactServerConfig.getDatabaseName();
+    List<CedarResourceType> unconfigured = ImpexArtifactStores.unconfiguredTypes(artifactServerConfig);
+    if (!unconfigured.isEmpty()) {
+      out.error("The artifact store configuration names no MongoDB collection for "
+          + unconfigured.stream().map(CedarResourceType::getValue).toList() + ". Nothing was changed.");
+      return -1;
+    }
+    MongoClient mongoClientForDocuments = CedarDataServices.getInstance().getMongoClientFactoryForDocuments().getClient();
+    try {
+      stores = ImpexArtifactStores.open(mongoClientForDocuments, artifactServerConfig);
+    } catch (RuntimeException e) {
+      out.error("The artifact store cannot be opened for the restore. Nothing was changed.", e);
       return -1;
     }
 
-    String mongoDatabaseName = cedarConfig.getArtifactServerConfig().getDatabaseName();
+    if (validation.valueConstraintCount() > 0) {
+      String vcCollection = artifactServerConfig.getMongoCollectionName(CedarResourceType.VALUE_CONSTRAINT);
+      ArtifactIdIndexProbe.Status vcIndexStatus =
+          new ArtifactIdIndexProbe(mongoClientForDocuments, mongoDatabaseName, List.of(vcCollection)).inspect();
+      if (!vcIndexStatus.complete()) {
+        out.error("The value-constraint collection is not ready for import: " + vcIndexStatus.describe()
+            + " Run artifactServer-initDB first. Nothing was changed.");
+        return -1;
+      }
+    }
+
+    // Reading any predecessor exercises the same unique partial index the store requires on
+    // successor creation. The current contents of the collection are irrelevant to this check.
+    if (validation.predecessorForIndexCheck().isPresent()) {
+      try {
+        stores.valueConstraints().hasSuccessor(validation.predecessorForIndexCheck().orElseThrow());
+      } catch (IOException missingIndex) {
+        out.error("The value-constraint successor index is unavailable. Run artifactServer-initDB first. "
+            + "Nothing was changed.", missingIndex);
+        return -1;
+      }
+    }
+
     if (!confirmReplacement(importDir, mongoDatabaseName)) {
       return -1;
     }
@@ -124,33 +247,10 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
     resourceTypeList.add(CedarResourceType.ELEMENT);
     resourceTypeList.add(CedarResourceType.TEMPLATE);
     resourceTypeList.add(CedarResourceType.INSTANCE);
+    resourceTypeList.add(CedarResourceType.VALUE_CONSTRAINT);
 
     sortList = new ArrayList<>();
     sortList.add(DEFAULT_SORT);
-
-    MongoClient mongoClientForDocuments = CedarDataServices.getInstance().getMongoClientFactoryForDocuments().getClient();
-
-    MongoConfig artifactServerConfig = cedarConfig.getArtifactServerConfig();
-
-    templateFieldService = new TemplateFieldServiceMongoDB(
-        mongoClientForDocuments,
-        artifactServerConfig.getDatabaseName(),
-        artifactServerConfig.getMongoCollectionName(CedarResourceType.FIELD));
-
-    templateElementService = new TemplateElementServiceMongoDB(
-        mongoClientForDocuments,
-        artifactServerConfig.getDatabaseName(),
-        artifactServerConfig.getMongoCollectionName(CedarResourceType.ELEMENT));
-
-    templateService = new TemplateServiceMongoDB(
-        mongoClientForDocuments,
-        artifactServerConfig.getDatabaseName(),
-        artifactServerConfig.getMongoCollectionName(CedarResourceType.TEMPLATE));
-
-    templateInstanceService = new TemplateInstanceServiceMongoDB(
-        mongoClientForDocuments,
-        artifactServerConfig.getDatabaseName(),
-        artifactServerConfig.getMongoCollectionName(CedarResourceType.INSTANCE));
 
     linkedDataUtil = cedarConfig.getLinkedDataUtil();
     documentsNotWritten = new ArrayList<>();
@@ -167,20 +267,23 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
 
     neo4jGraphSession = CedarDataServices.getInstance().getGraphServiceSession(administrator);
 
-    out.info("Importing users");
-    processFolder(userImportPath, this::importUser);
-
-    out.info("Importing groups");
-    processFolder(groupImportPath, this::importGroup);
-
-    out.info("Importing resources");
-    processFolder(resourceImportPath, this::importResource);
-
-    // An arc joins two nodes, either of which an archive read later may hold, so the arcs wait for every node.
-    out.info("Importing arcs");
-    processFolder(userImportPath, this::importIncomingArcs);
-    processFolder(groupImportPath, this::importIncomingArcs);
-    processFolder(resourceImportPath, this::importIncomingArcs);
+    try {
+      out.info("Importing users");
+      userArchives.forEach(this::importUser);
+      out.info("Importing groups");
+      groupArchives.forEach(this::importGroup);
+      // Insert each value constraint after its predecessor and before the artifacts that reference it.
+      out.info("Importing resources");
+      validation.restoreOrder().forEach(path -> importResource(path, source.resolve(importPath.relativize(path))));
+      // An arc can join nodes in different archives. Restore it only after both endpoints exist.
+      out.info("Importing arcs");
+      userArchives.forEach(this::importIncomingArcs);
+      groupArchives.forEach(this::importIncomingArcs);
+      resourceArchives.forEach(this::importIncomingArcs);
+    } catch (IllegalStateException e) {
+      report.accept("Restore incomplete after clearing the stores. " + e.getMessage());
+      return -1;
+    }
 
     // A folder records its parent's identifier, which the export leaves to the CONTAINS arcs.
     out.info("Recording each folder's parent");
@@ -189,12 +292,96 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
       return -1;
     }
 
+    // The categories come last, as their owners, roles and assignments name users, groups and artifacts.
+    CategoryRestorer.Result categoryResult = null;
+    if (categoryPlan.mode() == CategoryRestorePlan.Mode.RESTORE) {
+      out.info("Restoring categories");
+      categoryResult = CategoryRestorer.restore(categoryPlan, administrator.getCedarUser().getId(),
+          categoryGraph(administrator));
+      categoryResult.warnings().forEach(out::warn);
+    }
+
+    boolean failed = false;
     if (!documentsNotWritten.isEmpty()) {
       out.error((documentsNotWritten.size() == 1 ? "1 document was" : documentsNotWritten.size() + " documents were")
           + " not written to the artifact store, so their artifacts cannot be opened: " + documentsNotWritten);
+      failed = true;
+    }
+    if (categoryResult != null && !categoryResult.isComplete()) {
+      categoryResult.errors().forEach(report);
+      out.error((categoryResult.errors().size() == 1 ? "1 category write" : categoryResult.errors().size()
+          + " category writes") + " failed, so the category tree is incomplete. Both stores have already been "
+          + "replaced, so restore the export again after correcting the cause.");
+      failed = true;
+    }
+    if (failed) {
       return -1;
     }
+    reportRestoreSummary(userArchives.size(), groupArchives.size(), validation, categoryPlan, categoryResult);
     return 0;
+  }
+
+  private void reportRestoreSummary(int userCount, int groupCount,
+                                    ValueConstraintImportValidator.ValidationResult validation,
+                                    CategoryRestorePlan categoryPlan, CategoryRestorer.Result categoryResult) {
+    var counts = validation.resourceCounts();
+    out.info("Restored " + userCount + " users, " + groupCount + " groups, "
+        + counts.getOrDefault(CedarResourceType.FOLDER, 0) + " folders, "
+        + counts.getOrDefault(CedarResourceType.FIELD, 0) + " fields, "
+        + counts.getOrDefault(CedarResourceType.ELEMENT, 0) + " elements, "
+        + counts.getOrDefault(CedarResourceType.TEMPLATE, 0) + " templates, "
+        + counts.getOrDefault(CedarResourceType.INSTANCE, 0) + " instances, and "
+        + validation.valueConstraintCount() + " value constraints ("
+        + validation.boundFieldCount() + " bound fields verified).");
+    String notRestoredCategories = "";
+    if (categoryResult != null) {
+      out.info("Restored " + categoryResult.restoredIds().size() + " categories with "
+          + categoryResult.grantCount() + " roles and " + categoryResult.assignmentCount()
+          + " artifact assignments. Category identifiers and archived provenance were retained.");
+    } else {
+      notRestoredCategories = "categories and category assignments (the export predates category backup"
+          + (categoryPlan.skippedLegacyAssignments() > 0
+          ? "; " + categoryPlan.skippedLegacyAssignments() + " recorded assignments were skipped" : "")
+          + "; run graphDb-createGlobalObjects to create a root category), ";
+    }
+    out.info("Not restored by impex-importAll: " + notRestoredCategories + "OpenSearch index "
+        + "(run search-regenerateIndex), Keycloak accounts/credentials, MongoDB/Neo4j indexes and constraints "
+        + "(run artifactServer-initDB / graphDb-createIndices), and external terminology server releases.");
+  }
+
+  /** The graph operations of a category restore, through the graph library's sessions, acting as the administrator. */
+  protected CategoryRestorer.CategoryGraph categoryGraph(CedarRequestContext administrator) {
+    CategoryServiceSession categories = CedarDataServices.getInstance().getCategoryServiceSession(administrator);
+    GraphServiceSession graph = CedarDataServices.getInstance().getGraphServiceSession(administrator);
+    return new CategoryRestorer.CategoryGraph() {
+      @Override
+      public String createCategory(CategoryRestorePlan.Category category, String ownerId) {
+        FolderServerCategory created = graph.restoreCategory(category.node(), CedarUserId.build(ownerId));
+        return created == null ? null : created.getId();
+      }
+
+      @Override
+      public boolean grant(String principalId, RelationLabel role, String categoryId) {
+        return graph.createArc(CedarUntypedResourceId.build(principalId), role, CedarCategoryId.build(categoryId));
+      }
+
+      @Override
+      public boolean assign(List<String> restoredCategoryIds, String artifactId) {
+        return categories.attachCategoriesToArtifact(
+            restoredCategoryIds.stream().map(CedarCategoryId::build).toList(), CedarUntypedArtifactId.build(artifactId));
+      }
+    };
+  }
+
+  static List<Path> collectArchives(Path rootFolder) {
+    if (Files.notExists(rootFolder)) {
+      return List.of();
+    }
+    try (var paths = Files.walk(rootFolder)) {
+      return paths.filter(Files::isRegularFile).toList();
+    } catch (IOException e) {
+      throw new java.io.UncheckedIOException("Cannot enumerate " + rootFolder, e);
+    }
   }
 
   protected boolean confirmReplacement(String importDir, String mongoDatabaseName) {
@@ -203,18 +390,11 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
   }
 
   private void deleteAllMongoData() {
-    String mongoDatabaseNameForDocuments = cedarConfig.getArtifactServerConfig().getDatabaseName();
+    MongoConfig store = cedarConfig.getArtifactServerConfig();
     MongoClient mongoClientForDocuments = CedarDataServices.getInstance().getMongoClientFactoryForDocuments().getClient();
-
-    String templateFieldsCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.FIELD.getValue());
-    String templateElementsCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.ELEMENT.getValue());
-    String templateInstancesCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.INSTANCE.getValue());
-    String templatesCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.TEMPLATE.getValue());
-
-    emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, templateFieldsCollectionName);
-    emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, templateElementsCollectionName);
-    emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, templateInstancesCollectionName);
-    emptyCollection(mongoClientForDocuments, mongoDatabaseNameForDocuments, templatesCollectionName);
+    for (CedarResourceType type : ImpexArtifactStores.DOCUMENT_TYPES) {
+      emptyCollection(mongoClientForDocuments, store.getDatabaseName(), store.getMongoCollectionName(type));
+    }
   }
 
   protected void emptyCollection(MongoClient client, String databaseName, String collectionName) {
@@ -225,71 +405,24 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
   }
 
 
-  private void processFolder(Path rootFolder, Consumer<Path> function) {
-    File root = rootFolder.toFile();
-    File[] files = root.listFiles((FileFilter) FileFileFilter.FILE);
-    if (files != null) {
-      for (File file : files) {
-        function.accept(file.toPath());
-      }
-    }
-    File[] folders = root.listFiles((FileFilter) DirectoryFileFilter.DIRECTORY);
-    if (folders != null) {
-      for (File dir : folders) {
-        processFolder(dir.toPath(), function);
-      }
-    }
-  }
-
-  private JsonNode getArchivedFile(Path p, String zipEntryName) {
-    ZipFile zf = null;
-    try {
-      zf = new ZipFile(p.toFile());
-      InputStream in = zf.getInputStream(zf.getEntry(zipEntryName));
-      return JsonMapper.STRICT_MAPPER.readTree(in);
-    } catch (IOException e) {
-      e.printStackTrace();
-    } finally {
-      if (zf != null) {
-        try {
-          zf.close();
-        } catch (IOException e) {
-          e.printStackTrace();
+  static JsonNode getArchivedFile(Path path, String name) {
+    try (ZipFile zip = new ZipFile(path.toFile())) {
+      var entry = zip.getEntry(name);
+      if (entry == null) {
+        if (ImportExportConstants.INCOMING_SUFFIX.equals(name)) {
+          return JsonMapper.STRICT_MAPPER.createArrayNode();
         }
+        throw new IOException("required entry is missing");
       }
-    }
-    return null;
-  }
-
-  /**
-   * Why the import could not complete a resource archive, or null when it can. The archive must hold a graph node
-   * of a type the import creates and, unless the node is a folder, the artifact's document. An export writes an
-   * artifact whose document is missing from the artifact store with JSON null in its place.
-   */
-  private static String whyIncomplete(Path archive) {
-    try (ZipFile zip = new ZipFile(archive.toFile())) {
-      JsonNode node = archivedPart(zip, ImportExportConstants.NODE_SUFFIX);
-      CedarResourceType type = node == null ? null :
-          CedarResourceType.forValue(node.path(NodeProperty.Label.RESOURCE_TYPE).asText());
-      if (type == null || !IMPORTED_TYPES.contains(type)) {
-        return "it holds no graph node of a folder, field, element, template or instance";
+      try (InputStream input = zip.getInputStream(entry)) {
+        JsonNode body = JsonMapper.STRICT_MAPPER.readTree(input);
+        if (body == null || body.isMissingNode() || body.isNull()) {
+          throw new IOException("empty archive entry");
+        }
+        return body;
       }
-      if (type != CedarResourceType.FOLDER && !(archivedPart(zip, ImportExportConstants.CONTENT_SUFFIX) instanceof ObjectNode)) {
-        return "it holds no document for its " + type.getValue();
-      }
-      return null;
     } catch (IOException e) {
-      return "it cannot be read (" + e.getMessage() + ")";
-    }
-  }
-
-  private static JsonNode archivedPart(ZipFile zip, String name) throws IOException {
-    ZipEntry entry = zip.getEntry(name);
-    if (entry == null) {
-      return null;
-    }
-    try (InputStream in = zip.getInputStream(entry)) {
-      return JsonMapper.STRICT_MAPPER.readTree(in);
+      throw new IllegalStateException("Cannot read " + path + " entry " + name + ": " + e.getMessage(), e);
     }
   }
 
@@ -298,14 +431,18 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
     neo4jGraphSession.createUser(getArchivedFile(p, ImportExportConstants.NODE_SUFFIX));
   }
 
-  private CedarRequestContext exportedAdministrator(Path userImportPath) {
+  private CedarRequestContext exportedAdministrator(List<Path> userArchives) {
     String adminApiKey = cedarConfig.getAdminUserConfig().getApiKey();
     List<CedarUser> administrators = new ArrayList<>();
-    processFolder(userImportPath, p -> {
+    userArchives.forEach(p -> {
       try {
-        CedarUser user = JsonMapper.TOLERANT_MAPPER.treeToValue(
-            getArchivedFile(p, ImportExportConstants.CONTENT_SUFFIX), CedarUser.class);
-        if (user.getApiKeys().stream().anyMatch(key -> adminApiKey.equals(key.getKey()))) {
+        JsonNode content = getArchivedFile(p, ImportExportConstants.CONTENT_SUFFIX);
+        if (content == null || !content.isObject()) {
+          return;
+        }
+        CedarUser user = JsonMapper.TOLERANT_MAPPER.treeToValue(content, CedarUser.class);
+        if (user != null && user.getApiKeys() != null
+            && user.getApiKeys().stream().anyMatch(key -> adminApiKey.equals(key.getKey()))) {
           administrators.add(user);
         }
       } catch (JsonProcessingException e) {
@@ -327,13 +464,13 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
     neo4jGraphSession.createGroup(getArchivedFile(p, ImportExportConstants.NODE_SUFFIX));
   }
 
-  private void importResource(Path p) {
+  private void importResource(Path p, Path original) {
     System.out.println("Import artifact:" + p);
     JsonNode node = withPlainReferences(getArchivedFile(p, ImportExportConstants.NODE_SUFFIX));
     FileSystemResource fsNode = importNodeIntoNeo(p, node);
     if (fsNode.getType() != CedarResourceType.FOLDER) {
       JsonNode content = getArchivedFile(p, ImportExportConstants.CONTENT_SUFFIX);
-      importResourceIntoMongo(p, content, fsNode.getType());
+      importResourceIntoMongo(original, content, fsNode.getType());
     }
   }
 
@@ -371,13 +508,15 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
     try {
       System.out.println("Import " + type + ":" + p);
       if (type == CedarResourceType.FIELD) {
-        templateFieldService.createTemplateField(content);
+        stores.fields().createTemplateField(content);
       } else if (type == CedarResourceType.ELEMENT) {
-        templateElementService.createTemplateElement(content);
+        stores.elements().createTemplateElement(content);
       } else if (type == CedarResourceType.TEMPLATE) {
-        templateService.createTemplate(content);
+        stores.templates().createTemplate(content);
       } else if (type == CedarResourceType.INSTANCE) {
-        templateInstanceService.createTemplateInstance(content);
+        stores.instances().createTemplateInstance(content);
+      } else if (type == CedarResourceType.VALUE_CONSTRAINT) {
+        stores.valueConstraints().createValueConstraintWithRevision(content);
       } else {
         out.error("Unknown artifact type " + type + " in " + p);
         documentsNotWritten.add(p.toString());
@@ -389,11 +528,23 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
   }
 
   private void createArcs(JsonNode incomingArcs) {
+    if (incomingArcs == null || !incomingArcs.isArray()) {
+      return;
+    }
     for (final JsonNode arc : incomingArcs) {
       String sourceId = arc.get("sourceId").textValue();
       String targetId = arc.get("targetId").textValue();
       String label = arc.get("label").textValue();
-      neo4jGraphSession.createArc(CedarUntypedResourceId.build(sourceId), RelationLabel.forValue(label), CedarUntypedResourceId.build(targetId));
+      RelationLabel relationLabel = RelationLabel.forValue(label);
+      // The category restore writes every arc that starts or ends at a category, using its original identifier.
+      // An export without categories records assignments to categories it does not hold, which cannot be restored.
+      if (relationLabel == RelationLabel.CONTAINSARTIFACT
+          || categoryIds.contains(sourceId) || categoryIds.contains(targetId)) {
+        continue;
+      }
+      if (relationLabel != null) {
+        neo4jGraphSession.createArc(CedarUntypedResourceId.build(sourceId), relationLabel, CedarUntypedResourceId.build(targetId));
+      }
     }
   }
 

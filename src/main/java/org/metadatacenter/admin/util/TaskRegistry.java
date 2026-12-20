@@ -15,6 +15,8 @@ public class TaskRegistry {
 
   public static final String ARTIFACT_SERVER_WIPE_ALL = "artifactServer-wipeAll";
 
+  public static final String BACKFILL_VALUE_CONSTRAINT_REFERENCES = "artifactServer-backfillValueConstraintReferences";
+
   public static final String ARTIFACT_SERVER_INIT_DB = "artifactServer-initDB";
 
   public static final String GRAPH_DB_SERVER_WIPE_ALL = "graphDb-wipeAll";
@@ -33,6 +35,7 @@ public class TaskRegistry {
 
   public static final String USER_PROFILE_LIST_ALL = "userProfile-listAll";
 
+  public static final String UPGRADE_VALUE_CONSTRAINT_PERMISSIONS = "userProfile-upgradeValueConstraintPermissions";
   public static final String USER_PROFILE_UPDATE_ALL_UPDATE_PERMISSIONS = "userProfile-updateAll-updatePermissions";
 
   public static final String USER_PROFILE_RESET_UI_PREFERENCES = "userProfile-reset-UIPreferences";
@@ -57,6 +60,7 @@ public class TaskRegistry {
     taskMap = new LinkedHashMap<>();
     taskMap.put(ARTIFACT_SERVER_WIPE_ALL, ArtifactServerWipeAll.class);
     taskMap.put(ARTIFACT_SERVER_INIT_DB, ArtifactServerInitDB.class);
+    taskMap.put(BACKFILL_VALUE_CONSTRAINT_REFERENCES, BackfillValueConstraintReferences.class);
 
     taskMap.put(GRAPH_DB_SERVER_WIPE_ALL, GraphDbWipeAll.class);
     taskMap.put(GRAPH_DB_SERVER_WIPE_CATEGORIES, GraphDbWipeCategories.class);
@@ -67,6 +71,7 @@ public class TaskRegistry {
 
     taskMap.put(USER_PROFILE_GET_ADMIN, UserProfileGetAdmin.class);
     taskMap.put(USER_PROFILE_LIST_ALL, UserProfileListAll.class);
+    taskMap.put(UPGRADE_VALUE_CONSTRAINT_PERMISSIONS, UpgradeValueConstraintPermissions.class);
     taskMap.put(USER_PROFILE_UPDATE_ALL_UPDATE_PERMISSIONS, UserProfileUpdateAllUpdatePermissions.class);
     taskMap.put(USER_PROFILE_RESET_UI_PREFERENCES, UserProfileResetUIPreferences.class);
 

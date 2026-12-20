@@ -30,6 +30,7 @@ public abstract class AbstractCedarAdminTask implements ICedarAdminTask {
   protected String templateFieldsCollectionName;
   protected String templateInstancesCollectionName;
   protected String templatesCollectionName;
+  protected String valueConstraintsCollectionName;
 
   @Override
   public void setArguments(String[] args) {
@@ -99,6 +100,7 @@ public abstract class AbstractCedarAdminTask implements ICedarAdminTask {
     templateElementsCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.ELEMENT.getValue());
     templatesCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.TEMPLATE.getValue());
     templateInstancesCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.INSTANCE.getValue());
+    valueConstraintsCollectionName = cedarConfig.getArtifactServerConfig().getCollections().get(CedarResourceType.VALUE_CONSTRAINT.getValue());
   }
 
 }
