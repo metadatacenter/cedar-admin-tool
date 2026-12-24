@@ -21,7 +21,6 @@ import org.metadatacenter.server.security.model.user.CedarUser;
 import org.metadatacenter.util.test.EmbeddedCedarNeo4j;
 import org.metadatacenter.util.test.TestAuthUtil;
 
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -49,8 +48,10 @@ class GraphDbCreateCaDSRObjectsTest {
   void theCaDsrAdministratorGetsAUserAHomeFolderAndTheCaDsrCategory() throws Exception {
     UserRepresentation caDSRAdmin = keycloakUser(cedarConfig.getCaDSRAdminUserConfig().getUserName());
 
-    assertEquals(0, run(List.of(keycloakUser("someone-else"), caDSRAdmin)));
-    assertEquals(0, run(List.of(caDSRAdmin)), "a second run succeeds too");
+    // Keycloak 26 returns the email even when the exact stored username matched.
+    caDSRAdmin.setUsername(caDSRAdmin.getEmail());
+    assertEquals(0, run(caDSRAdmin));
+    assertEquals(0, run(caDSRAdmin), "a second run succeeds too");
 
     CedarUser user = CedarDataServices.getInstance().getNeoUserService()
         .findUser(CedarUserId.build(cedarConfig.getLinkedDataUtil().getUserId(caDSRAdmin.getId())));
@@ -61,25 +62,30 @@ class GraphDbCreateCaDSRObjectsTest {
     CategoryServiceSession categories = CedarDataServices.getInstance().getCategoryServiceSession(context);
     FolderServerCategory root = categories.getRootCategory();
     assertNotNull(root);
-    FolderServerCategory caDSR = categories.getCategoryByParentAndName(root.getResourceId(),
+    FolderServerCategory cde = categories.getCategoryByParentAndName(root.getResourceId(),
+        cedarConfig.getFolderStructureConfig().getCdeRootCategory().getName());
+    assertNotNull(cde, "the CDE root category should sit under the internal root");
+    org.junit.jupiter.api.Assertions.assertFalse(cde.isAttachable(), "CDE is a grouping-only root category");
+    FolderServerCategory caDSR = categories.getCategoryByParentAndName(cde.getResourceId(),
         cedarConfig.getFolderStructureConfig().getCaDSRRootCategory().getName());
-    assertNotNull(caDSR, "the caDSR category should sit under the root category");
+    assertNotNull(caDSR, "the caDSR category should sit under the CDE category");
+    org.junit.jupiter.api.Assertions.assertTrue(caDSR.isAttachable(), "NCI caDSR should remain attachable");
 
     // The second run found everything in place and added nothing.
     assertEquals(1, GraphCounts.everybodyMemberships(cedarConfig, user.getId()), "one membership of Everybody");
     assertEquals(1, GraphCounts.homeFolders(cedarConfig, user.getId()), "one home folder");
     assertEquals(1, GraphCounts.count(cedarConfig, "MATCH (:Category {" + Neo4JUtil.escapePropertyName(
-            NodeProperty.ID.getValue()) + ": $root})-[:CONTAINSCATEGORY]->(c:Category {"
+            NodeProperty.ID.getValue()) + ": $cde})-[:CONTAINSCATEGORY]->(c:Category {"
             + Neo4JUtil.escapePropertyName(NodeProperty.NAME.getValue()) + ": $name}) RETURN count(c)",
-        Map.of("root", root.getId(), "name", caDSR.getName())), "one caDSR category under the root");
+        Map.of("cde", cde.getId(), "name", caDSR.getName())), "one caDSR category under CDE");
   }
 
   @Test
   void aKeycloakWithoutTheCaDsrAdministratorIsRefused() {
-    assertEquals(-1, run(List.of(keycloakUser("someone-else"))));
+    assertEquals(-1, run(null));
   }
 
-  private static int run(List<UserRepresentation> keycloakUsers) {
+  private static int run(UserRepresentation exactMatch) {
     // The task acts as Keycloak's administrator, whom the seeded graph already holds.
     UserRepresentation admin = keycloakUser(cedarConfig.getAdminUserConfig().getUserName());
     String seededAdminId = TestAuthUtil.getAdminUser(cedarConfig).getId();
@@ -90,8 +96,9 @@ class GraphDbCreateCaDSRObjectsTest {
       }
 
       @Override
-      protected List<UserRepresentation> listAllUsersFromKeycloak() {
-        return keycloakUsers;
+      protected UserRepresentation getUserByExactUsername(String userName) {
+        assertEquals(cedarConfig.getCaDSRAdminUserConfig().getUserName(), userName);
+        return exactMatch;
       }
 
       @Override

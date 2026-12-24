@@ -72,16 +72,19 @@ public abstract class AbstractKeycloakReadingTask extends AbstractCedarAdminTask
   }
 
   protected UserRepresentation getAdminUserFromKeycloak() {
-    String userName = cedarConfig.getAdminUserConfig().getUserName();
-    Keycloak kc = KeycloakUtils.buildKeycloak(kcInfo);
-    RealmResource realm = kc.realm(kcInfo.getKeycloakRealmName());
-    out.info("Reading admin user from Keycloak");
-    UserRepresentation user = null;
-    List<UserRepresentation> candidateUsers = realm.users().searchByUsername(userName, true);
-    if (candidateUsers.size() == 1) {
-      user = candidateUsers.get(0);
-    }
-    if (user != null) {
+    return getUserByExactUsername(cedarConfig.getAdminUserConfig().getUserName());
+  }
+
+  // With email-as-username enabled, Keycloak 26 can return the email in getUsername()
+  // even when the stored login name matched the exact query. Use the result's stable ID.
+  protected UserRepresentation getUserByExactUsername(String userName) {
+    try (Keycloak kc = KeycloakUtils.buildKeycloak(kcInfo)) {
+      RealmResource realm = kc.realm(kcInfo.getKeycloakRealmName());
+      List<UserRepresentation> candidates = realm.users().searchByUsername(userName, true);
+      if (candidates.size() != 1) {
+        return null;
+      }
+      UserRepresentation user = candidates.get(0);
       UserResource userResource = realm.users().get(user.getId());
       List<RoleRepresentation> roleRepresentations = userResource.roles().realmLevel().listEffective();
       List<String> realmRoles = new ArrayList<>();
@@ -89,8 +92,8 @@ public abstract class AbstractKeycloakReadingTask extends AbstractCedarAdminTask
         realmRoles.add(rr.getName());
       }
       user.setRealmRoles(realmRoles);
+      return user;
     }
-    return user;
   }
 
   protected void printOutUser(AdminOutput out, UserRepresentation ur) {
