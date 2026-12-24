@@ -62,17 +62,22 @@ class GraphDbCreateCaDSRObjectsTest {
     CategoryServiceSession categories = CedarDataServices.getInstance().getCategoryServiceSession(context);
     FolderServerCategory root = categories.getRootCategory();
     assertNotNull(root);
-    FolderServerCategory caDSR = categories.getCategoryByParentAndName(root.getResourceId(),
+    FolderServerCategory cde = categories.getCategoryByParentAndName(root.getResourceId(),
+        cedarConfig.getFolderStructureConfig().getCdeRootCategory().getName());
+    assertNotNull(cde, "the CDE root category should sit under the internal root");
+    org.junit.jupiter.api.Assertions.assertFalse(cde.isAttachable(), "CDE is a grouping-only root category");
+    FolderServerCategory caDSR = categories.getCategoryByParentAndName(cde.getResourceId(),
         cedarConfig.getFolderStructureConfig().getCaDSRRootCategory().getName());
-    assertNotNull(caDSR, "the caDSR category should sit under the root category");
+    assertNotNull(caDSR, "the caDSR category should sit under the CDE category");
+    org.junit.jupiter.api.Assertions.assertTrue(caDSR.isAttachable(), "NCI caDSR should remain attachable");
 
     // The second run found everything in place and added nothing.
     assertEquals(1, GraphCounts.everybodyMemberships(cedarConfig, user.getId()), "one membership of Everybody");
     assertEquals(1, GraphCounts.homeFolders(cedarConfig, user.getId()), "one home folder");
     assertEquals(1, GraphCounts.count(cedarConfig, "MATCH (:Category {" + Neo4JUtil.escapePropertyName(
-            NodeProperty.ID.getValue()) + ": $root})-[:CONTAINSCATEGORY]->(c:Category {"
+            NodeProperty.ID.getValue()) + ": $cde})-[:CONTAINSCATEGORY]->(c:Category {"
             + Neo4JUtil.escapePropertyName(NodeProperty.NAME.getValue()) + ": $name}) RETURN count(c)",
-        Map.of("root", root.getId(), "name", caDSR.getName())), "one caDSR category under the root");
+        Map.of("cde", cde.getId(), "name", caDSR.getName())), "one caDSR category under CDE");
   }
 
   @Test

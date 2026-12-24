@@ -367,7 +367,7 @@ public class ImpexImportAll extends AbstractNeo4JAccessTask {
 
       @Override
       public boolean assign(List<String> restoredCategoryIds, String artifactId) {
-        return categories.attachCategoriesToArtifact(
+        return categories.restoreCategoriesOnArtifact(
             restoredCategoryIds.stream().map(CedarCategoryId::build).toList(), CedarUntypedArtifactId.build(artifactId));
       }
     };
