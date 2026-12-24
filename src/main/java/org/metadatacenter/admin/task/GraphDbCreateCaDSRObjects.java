@@ -12,8 +12,6 @@ import org.metadatacenter.server.security.model.user.CedarUser;
 import org.metadatacenter.server.security.util.CedarUserUtil;
 import org.metadatacenter.server.service.UserService;
 
-import java.util.List;
-
 public class GraphDbCreateCaDSRObjects extends AbstractNeo4JAccessTask {
 
   public GraphDbCreateCaDSRObjects() {
@@ -31,17 +29,10 @@ public class GraphDbCreateCaDSRObjects extends AbstractNeo4JAccessTask {
   public int execute() {
     AdminServiceSession adminSession = createUnconditionalCedarAdminSession(cedarConfig);
 
-    UserRepresentation caDSRAdminRepresentation = null;
-
     String caDSRAdminUserName = cedarConfig.getCaDSRAdminUserConfig().getUserName();
-    List<UserRepresentation> userRepresentations = listAllUsersFromKeycloak();
-    for (UserRepresentation ur : userRepresentations) {
-      if (caDSRAdminUserName.equals(ur.getUsername())) {
-        caDSRAdminRepresentation = ur;
-      }
-    }
+    UserRepresentation caDSRAdminRepresentation = getUserByExactUsername(caDSRAdminUserName);
     if (caDSRAdminRepresentation == null) {
-      out.error("Keycloak has no user named '" + caDSRAdminUserName + "'. Create that user first.");
+      out.error("Expected exactly one Keycloak user named '" + caDSRAdminUserName + "'. Check the realm before continuing.");
       return -1;
     }
 
