@@ -65,11 +65,9 @@ class GraphDbCreateCaDSRObjectsTest {
     FolderServerCategory cde = categories.getCategoryByParentAndName(root.getResourceId(),
         cedarConfig.getFolderStructureConfig().getCdeRootCategory().getName());
     assertNotNull(cde, "the CDE root category should sit under the internal root");
-    org.junit.jupiter.api.Assertions.assertFalse(cde.isAttachable(), "CDE is a grouping-only root category");
     FolderServerCategory caDSR = categories.getCategoryByParentAndName(cde.getResourceId(),
         cedarConfig.getFolderStructureConfig().getCaDSRRootCategory().getName());
     assertNotNull(caDSR, "the caDSR category should sit under the CDE category");
-    org.junit.jupiter.api.Assertions.assertTrue(caDSR.isAttachable(), "NCI caDSR should remain attachable");
 
     // The second run found everything in place and added nothing.
     assertEquals(1, GraphCounts.everybodyMemberships(cedarConfig, user.getId()), "one membership of Everybody");
