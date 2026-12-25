@@ -27,6 +27,8 @@ public class TaskRegistry {
 
   public static final String GRAPH_DB_SERVER_CREATE_GLOBAL_OBJECTS = "graphDb-createGlobalObjects";
 
+  public static final String GRAPH_DB_SERVER_SEED_DEFAULT_CATEGORIES = "graphDb-seedDefaultCategories";
+
   public static final String GRAPH_DB_SERVER_CREATE_CADSR_OBJECTS = "graphDb-createCaDSRObjects";
 
   public static final String GRAPH_DB_SERVER_CREATE_ALL_USERS = "graphDb-createAllUsers";
@@ -66,6 +68,7 @@ public class TaskRegistry {
     taskMap.put(GRAPH_DB_SERVER_WIPE_CATEGORIES, GraphDbWipeCategories.class);
     taskMap.put(GRAPH_DB_SERVER_CREATE_INDICES, GraphDbCreateIndicesAndConstraints.class);
     taskMap.put(GRAPH_DB_SERVER_CREATE_GLOBAL_OBJECTS, GraphDbCreateGlobalObjects.class);
+    taskMap.put(GRAPH_DB_SERVER_SEED_DEFAULT_CATEGORIES, GraphDbSeedDefaultCategories.class);
     taskMap.put(GRAPH_DB_SERVER_CREATE_CADSR_OBJECTS, GraphDbCreateCaDSRObjects.class);
     taskMap.put(GRAPH_DB_SERVER_CREATE_ALL_USERS, GraphDbCreateAllUsers.class);
 

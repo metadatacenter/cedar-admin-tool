@@ -8,12 +8,14 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.metadatacenter.admin.util.AdminOutput;
 import org.metadatacenter.bridge.CedarDataServices;
 import org.metadatacenter.config.CedarConfig;
+import org.metadatacenter.config.DefaultCategoryCatalog;
 import org.metadatacenter.config.environment.CedarEnvironmentVariableProvider;
 import org.metadatacenter.id.CedarFolderId;
 import org.metadatacenter.model.SystemComponent;
 import org.metadatacenter.model.folderserver.basic.FolderServerFolder;
 import org.metadatacenter.rest.context.CedarRequestContextFactory;
 import org.metadatacenter.server.AdminServiceSession;
+import org.metadatacenter.server.DefaultCategorySeedReport;
 import org.metadatacenter.server.FolderServiceSession;
 import org.metadatacenter.server.UserServiceSession;
 import org.metadatacenter.server.neo4j.NodeLabel;
@@ -246,6 +248,16 @@ class GraphDbCreateIndicesAndConstraintsTest {
     @Override
     public void ensureGlobalObjectsExists() {
       delegate.ensureGlobalObjectsExists();
+    }
+
+    @Override
+    public DefaultCategorySeedReport ensureDefaultCategoriesExist() {
+      return delegate.ensureDefaultCategoriesExist();
+    }
+
+    @Override
+    public DefaultCategorySeedReport ensureDefaultCategoriesExist(DefaultCategoryCatalog catalog) {
+      return delegate.ensureDefaultCategoriesExist(catalog);
     }
 
     @Override

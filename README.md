@@ -104,7 +104,16 @@ after collecting the shared definitions, so the order of files in the export is 
 Archives from before category backup also remain supported. Such an export has neither
 `export-manifest.json` nor a `categories` directory. It imports as before without categories, and
 the import reports how many recorded assignments it skipped. Run `cedarat graphDb-createGlobalObjects`
-afterwards to create a root category.
+afterwards to create a root category and the default category hierarchy.
+
+## Seeding the Default Category Hierarchy
+
+`cedarat graphDb-seedDefaultCategories` creates any missing categories from the packaged six-root
+hierarchy (`CDE`, `Curation & Collections`, `Domain`, `Metadata Scope`, `Programs & Consortia`, and
+`Standards & Frameworks`) and grants `Everyone` the Classifier role on newly created level-2 open
+categories. Existing categories—matched by `schema:identifier` or by parent and case-insensitive
+name—keep their name, description, owner and permissions unchanged, so a second run changes nothing.
+Pass `--file <path>` to seed from a deployment-specific YAML catalog.
 
 ### Restore Order
 
