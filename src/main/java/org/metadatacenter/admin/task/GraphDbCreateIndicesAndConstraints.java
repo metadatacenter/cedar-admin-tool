@@ -2,15 +2,15 @@ package org.metadatacenter.admin.task;
 
 import org.metadatacenter.model.RelationLabel;
 import org.metadatacenter.server.AdminServiceSession;
-import org.metadatacenter.server.neo4j.Neo4jConfig;
+import org.metadatacenter.server.neo4j.GraphTransactionTimeouts;
+import org.metadatacenter.server.neo4j.Neo4jDrivers;
 import org.metadatacenter.server.neo4j.NodeLabel;
 import org.metadatacenter.server.neo4j.cypher.NodeProperty;
 import org.metadatacenter.server.neo4j.util.Neo4JUtil;
-import org.neo4j.driver.AuthTokens;
 import org.neo4j.driver.Driver;
-import org.neo4j.driver.GraphDatabase;
 import org.neo4j.driver.Record;
 import org.neo4j.driver.Session;
+import org.neo4j.driver.exceptions.Neo4jException;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -18,6 +18,9 @@ import java.util.List;
 import java.util.Map;
 
 public class GraphDbCreateIndicesAndConstraints extends AbstractNeo4JAccessTask {
+
+  // Neo4jDoiRegistrationStore creates this rule on first use and caches that it is ready.
+  private static final String DOI_CONSTRAINT = "cedar_doi_registration_source";
 
   public GraphDbCreateIndicesAndConstraints() {
     description.add("Creates indices and constraints.");
@@ -30,11 +33,17 @@ public class GraphDbCreateIndicesAndConstraints extends AbstractNeo4JAccessTask 
 
   @Override
   public int execute() {
+    try (Driver driver = Neo4jDrivers.open(cedarConfig); Session session = driver.session()) {
+      return rebuild(session);
+    }
+  }
+
+  private int rebuild(Session session) {
     refused.clear();
     // Neo4j refuses a uniqueness constraint over data that breaks it, and the schema is removed before any rule is
     // created, so a refused rule would leave the graph with fewer rules than it had. Every rule is therefore checked
     // against the data first, and a violation stops the task before anything changes.
-    List<String> violations = uniquenessViolations();
+    List<String> violations = uniquenessViolations(session);
     if (!violations.isEmpty()) {
       violations.forEach(out::error);
       out.error((violations.size() == 1 ? "1 value breaks" : violations.size() + " values break")
@@ -45,6 +54,7 @@ public class GraphDbCreateIndicesAndConstraints extends AbstractNeo4JAccessTask 
     AdminServiceSession adminSession = createUnconditionalCedarAdminSession(cedarConfig);
 
     removeAllConstraintsAndIndices(adminSession);
+    createDoiRegistrationConstraint(session);
 
     // Historical folder nodes predate parentFolderId. The relationship remains authoritative;
     // materialize its parent id before creating the composite sibling-name constraint.
@@ -164,7 +174,7 @@ public class GraphDbCreateIndicesAndConstraints extends AbstractNeo4JAccessTask 
    * nodes. A folder's parent is read as the backfill below will record it: from its CONTAINS arc, or from the node
    * where it has none.
    */
-  private List<String> uniquenessViolations() {
+  private List<String> uniquenessViolations(Session session) {
     String id = property(NodeProperty.ID);
     String nameLower = property(NodeProperty.NAME_LOWER);
     String parentCategoryId = property(NodeProperty.PARENT_CATEGORY_ID);
@@ -193,18 +203,19 @@ public class GraphDbCreateIndicesAndConstraints extends AbstractNeo4JAccessTask 
             + " WITH parent, n." + nameLower + " AS name, collect(n." + id + ") AS nodes WHERE size(nodes) > 1"
             + " RETURN toString(parent) + ' / ' + toString(name) AS value, nodes");
 
+    // Registrations are not resources. Collecting a missing @id would silently omit those nodes.
+    rules.put("CedarDoiRegistration.sourceArtifactId",
+        "MATCH (r:CedarDoiRegistration) WHERE r.sourceArtifactId IS NOT NULL"
+            + " WITH r.sourceArtifactId AS value, collect(elementId(r)) AS nodes WHERE size(nodes) > 1"
+            + " RETURN toString(value) AS value, nodes");
+
     List<String> violations = new ArrayList<>();
-    Neo4jConfig neo4j = Neo4jConfig.fromCedarConfig(cedarConfig);
-    try (Driver driver = GraphDatabase.driver(neo4j.getUri(),
-        AuthTokens.basic(neo4j.getUserName(), neo4j.getUserPassword()));
-         Session session = driver.session()) {
-      for (Map.Entry<String, String> rule : rules.entrySet()) {
-        out.info("Checking the data against the unique constraint on: " + rule.getKey());
-        for (Record row : session.run(rule.getValue()).list()) {
-          List<Object> nodes = row.get("nodes").asList();
-          violations.add("The unique constraint on " + rule.getKey() + " cannot be created: " + nodes.size()
-              + " nodes hold '" + row.get("value").asString() + "': " + nodes);
-        }
+    for (Map.Entry<String, String> rule : rules.entrySet()) {
+      out.info("Checking the data against the unique constraint on: " + rule.getKey());
+      for (Record row : session.run(rule.getValue()).list()) {
+        List<Object> nodes = row.get("nodes").asList();
+        violations.add("The unique constraint on " + rule.getKey() + " cannot be created: " + nodes.size()
+            + " nodes hold '" + row.get("value").asString() + "': " + nodes);
       }
     }
     return violations;
@@ -226,6 +237,24 @@ public class GraphDbCreateIndicesAndConstraints extends AbstractNeo4JAccessTask 
   private void removeAllConstraintsAndIndices(AdminServiceSession adminSession) {
     out.info("Removing all constraints and indices");
     check(adminSession.removeAllConstraintsAndIndices(), "removing all constraints and indices");
+  }
+
+  private void createDoiRegistrationConstraint(Session session) {
+    String step = "unique constraint " + DOI_CONSTRAINT + " on CedarDoiRegistration.sourceArtifactId";
+    out.info("Creating " + step);
+    try {
+      session.run("CREATE CONSTRAINT " + DOI_CONSTRAINT + " IF NOT EXISTS "
+          + "FOR (r:CedarDoiRegistration) REQUIRE r.sourceArtifactId IS UNIQUE",
+          GraphTransactionTimeouts.longRunning()).consume();
+      // IF NOT EXISTS can also succeed when a different rule already occupies the name.
+      boolean restored = session.run("SHOW CONSTRAINTS YIELD name, type, entityType, labelsOrTypes, properties"
+          + " WHERE name = $name AND type = 'UNIQUENESS' AND entityType = 'NODE'"
+          + " AND labelsOrTypes = ['CedarDoiRegistration'] AND properties = ['sourceArtifactId']",
+          Map.of("name", DOI_CONSTRAINT), GraphTransactionTimeouts.request()).list().size() == 1;
+      check(restored, "creating the " + step);
+    } catch (Neo4jException e) {
+      check(false, "creating the " + step + ": " + e.getMessage());
+    }
   }
 
   private void createIndex(AdminServiceSession adminSession, NodeLabel nodeLabel, NodeProperty property) {
