@@ -2,9 +2,9 @@ package org.metadatacenter.admin.task;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
 import org.metadatacenter.admin.util.AdminOutput;
 import org.metadatacenter.bridge.CedarDataServices;
 import org.metadatacenter.config.CedarConfig;
@@ -29,6 +29,7 @@ import org.neo4j.driver.AuthTokens;
 import org.neo4j.driver.Driver;
 import org.neo4j.driver.GraphDatabase;
 import org.neo4j.driver.Session;
+import org.neo4j.driver.exceptions.ClientException;
 
 import java.util.List;
 import java.util.Map;
@@ -36,7 +37,9 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * The task that gives the workspace graph its uniqueness rules and lookup indexes. Without the
@@ -50,7 +53,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * through. What the test does not reach is that one APOC call.
  */
 @Tag("integration")
-@ExtendWith(FreshStores.class)
 class GraphDbCreateIndicesAndConstraintsTest {
 
   private static CedarConfig cedarConfig;
@@ -67,6 +69,88 @@ class GraphDbCreateIndicesAndConstraintsTest {
   @AfterAll
   static void closeTheDriver() {
     driver.close();
+  }
+
+  @BeforeEach
+  void resetGraph() throws Exception {
+    EmbeddedCedarNeo4j.resetAndSeed(cedarConfig);
+  }
+
+  @Test
+  void eachRebuildPreservesRegistrationsAndEnforcesOneDoiPerSource() {
+    run("DROP CONSTRAINT cedar_doi_registration_source IF EXISTS", Map.of());
+    // Neither the preflight nor Neo4j uniqueness counts nodes missing the constrained property.
+    run("CREATE (:CedarDoiRegistration {sourceArtifactId: 'source-a', doi: '10.1234/a', state: 'PUBLISHED',"
+        + " supersededDois: ['10.1234/old']}), (:CedarDoiRegistration), (:CedarDoiRegistration)", Map.of());
+    var before = registrations();
+    assertEquals(3, before.size());
+
+    for (int attempt = 1; attempt <= 2; attempt++) {
+      assertEquals(0, task().execute(), "rebuild " + attempt);
+      try (Session session = driver.session()) {
+        var rules = session.run("SHOW CONSTRAINTS YIELD name, type, entityType, labelsOrTypes, properties"
+            + " WHERE name = 'cedar_doi_registration_source' AND type = 'UNIQUENESS' AND entityType = 'NODE'"
+            + " AND labelsOrTypes = ['CedarDoiRegistration'] AND properties = ['sourceArtifactId']").list();
+        assertEquals(1, rules.size(), "missing bridge constraint after rebuild " + attempt);
+      }
+      ClientException duplicate = assertThrows(ClientException.class, () ->
+          run("CREATE (:CedarDoiRegistration {sourceArtifactId: 'source-a', doi: '10.1234/b'})", Map.of()));
+      assertEquals("Neo.ClientError.Schema.ConstraintValidationFailed", duplicate.code());
+      assertEquals(before, registrations(), "registration nodes and all their properties must survive");
+    }
+  }
+
+  @Test
+  void conflictingRegistrationsWithoutResourceIdsStopTheRebuildBeforeAnyChange() throws Exception {
+    run("DROP CONSTRAINT cedar_doi_registration_source IF EXISTS", Map.of());
+    run("CREATE (:CedarDoiRegistration {sourceArtifactId: 'source-a', doi: '10.1234/a'}),"
+        + " (:CedarDoiRegistration {sourceArtifactId: 'source-a', doi: '10.1234/b'})", Map.of());
+    var before = registrations();
+    assertEquals(2, before.size());
+    Set<String> schemaBefore = schema();
+
+    var task = task(session -> fail("preflight must stop before opening the schema-changing session"));
+    Console.Run<Integer> refused = Console.run(task::execute);
+
+    assertEquals(-1, refused.result(), refused.printed());
+    assertTrue(refused.printed().contains("CedarDoiRegistration.sourceArtifactId"), refused.printed());
+    assertTrue(refused.printed().contains("2 nodes hold 'source-a'"), refused.printed());
+    for (var node : before) {
+      assertTrue(refused.printed().contains((String) node.get("nodeId")), refused.printed());
+    }
+    assertTrue(refused.printed().contains("Nothing was changed."), refused.printed());
+    assertEquals(schemaBefore, schema());
+    assertEquals(before, registrations());
+  }
+
+  @Test
+  void aDifferentRuleTakingTheBridgeNameDuringRebuildCannotPassAsRestoration() throws Exception {
+    // IF NOT EXISTS can silently skip creation when the name already belongs to a different rule.
+    assertRestorationFails("CREATE CONSTRAINT cedar_doi_registration_source"
+        + " FOR (r:CedarDoiRegistration) REQUIRE r.doi IS UNIQUE");
+  }
+
+  @Test
+  void aConflictArrivingAfterPreflightFailsRestorationAndLeavesBothRecords() throws Exception {
+    assertRestorationFails("CREATE (:CedarDoiRegistration {sourceArtifactId: 'source-a'}),"
+        + " (:CedarDoiRegistration {sourceArtifactId: 'source-a'})");
+    assertEquals(2, registrations().size());
+  }
+
+  private static void assertRestorationFails(String interference) throws Exception {
+    var task = task(session -> session, () -> run(interference, Map.of()));
+    Console.Run<Integer> refused = Console.run(task::execute);
+
+    assertEquals(-1, refused.result(), refused.printed());
+    assertTrue(refused.printed().contains("Failed: creating the unique constraint cedar_doi_registration_source"),
+        refused.printed());
+  }
+
+  private static List<Map<String, Object>> registrations() {
+    try (Session session = driver.session()) {
+      return session.run("MATCH (r:CedarDoiRegistration) RETURN elementId(r) AS nodeId, properties(r) AS data"
+          + " ORDER BY nodeId").list(row -> row.asMap());
+    }
   }
 
   @Test
@@ -208,6 +292,11 @@ class GraphDbCreateIndicesAndConstraintsTest {
 
   /** The task, with its admin session passed through {@code wrap} as well. */
   private static GraphDbCreateIndicesAndConstraints task(java.util.function.UnaryOperator<AdminServiceSession> wrap) {
+    return task(wrap, () -> {});
+  }
+
+  private static GraphDbCreateIndicesAndConstraints task(java.util.function.UnaryOperator<AdminServiceSession> wrap,
+                                                         Runnable afterDrop) {
     GraphDbCreateIndicesAndConstraints task = new GraphDbCreateIndicesAndConstraints() {
       @Override
       public void init() {
@@ -217,7 +306,7 @@ class GraphDbCreateIndicesAndConstraintsTest {
       protected AdminServiceSession createUnconditionalCedarAdminSession(CedarConfig cedarConfig) {
         try {
           return wrap.apply(new SchemaDroppingAdminSession(CedarDataServices.getInstance().getAdminServiceSession(
-              CedarRequestContextFactory.fromUser(TestAuthUtil.getAdminUser(cedarConfig)))));
+              CedarRequestContextFactory.fromUser(TestAuthUtil.getAdminUser(cedarConfig))), afterDrop));
         } catch (Exception e) {
           throw new IllegalStateException(e);
         }
@@ -230,7 +319,7 @@ class GraphDbCreateIndicesAndConstraintsTest {
   }
 
   /** Removes the schema as {@code apoc.schema.assert({}, {})} does, and delegates everything else. */
-  private record SchemaDroppingAdminSession(AdminServiceSession delegate) implements AdminServiceSession {
+  private record SchemaDroppingAdminSession(AdminServiceSession delegate, Runnable afterDrop) implements AdminServiceSession {
 
     @Override
     public boolean removeAllConstraintsAndIndices() {
@@ -242,6 +331,7 @@ class GraphDbCreateIndicesAndConstraintsTest {
           session.run("DROP INDEX `" + record.get("name").asString() + "`").consume();
         }
       }
+      afterDrop.run();
       return true;
     }
 
