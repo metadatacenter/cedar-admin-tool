@@ -44,10 +44,11 @@ value constraints, both draft and published. Each artifact keeps its `@id`, `pav
 ownership and sharing come back through the `CONTAINS`, `OWNS`, `VIEWER_ROLE`, `EDITOR_ROLE`,
 `MANAGER_ROLE`, `MEMBEROF` and `PREVIOUSVERSION` arcs.
 
-A value constraint keeps its rules as exported. These include string and numeric rules and the
-coded `class`, `branch`, `ontology` and `valueSet` entries with their release pins and per-source
-exclusions. A bound field keeps its `_valueConstraintRef`, its effective `_valueConstraints`
-snapshot and its field-local settings.
+A value constraint keeps its rules as exported. In JSON, a coded definition combines
+`class`, `branch`, `ontology`, `reference` and `intersection` entries in `values`. Its `exclude`
+list removes matches from the combined result. On an inline field, `exclusions` on an
+ontology apply only to that source. A bound field keeps its `_valueConstraintRef`, its
+effective `_valueConstraints` snapshot and its field-local settings.
 
 ### Categories
 
@@ -78,9 +79,10 @@ store. The following conditions stop the import and leave the existing installat
 - The unique `@id` index for definitions is missing or unavailable. A restore with successors
   also stops if it cannot use the partial unique index on `pav:previousVersion`.
 - The definition fails the CEDAR model checks or the graph and document disagree on status,
-  version or predecessor. Composition operators such as `exclude`, `intersection` and `reference`
-  are reserved for later work.
-- A published `ontology`, `branch` or `valueSet` operand lacks a release pin, or a pin has an
+  version or predecessor.
+- A reference fails to identify an exact published revision in the archive, or a chain of
+  references contains a cycle.
+- A published `ontology` or `branch` operand lacks a release pin, or a pin has an
   invalid hash or date. This offline check cannot establish that a pinned release exists locally.
   Explicit coded entries can stand alone without a release.
 - The predecessor chain has a missing or unpublished predecessor, a fork, a cycle or a
