@@ -105,20 +105,27 @@ class ValueConstraintImportValidatorTest {
             type: text-field
             name: Specimen identifier
             constraint: {id: "%s", version: 1.2.2}
+            configuration:
+              propertyIri: https://example.org/properties/specimenId
           - key: viability
             type: numeric-field
             name: Viability
             constraint: {id: "%s", version: 1.3.3}
             configuration:
+              propertyIri: https://example.org/properties/viability
               multiple: true
           - key: cellElement
             type: element
             name: Cell
+            configuration:
+              propertyIri: https://example.org/properties/cellElement
             children:
               - key: cellType
                 type: controlled-term-field
                 name: Cell type
                 constraint: {id: "%s", version: 1.0.0}
+                configuration:
+                  propertyIri: https://example.org/properties/cellType
         """.formatted(VC_STRING_ID, VC_NUMERIC_ID, VC_CODED_ID);
     ObjectNode template = (ObjectNode) JsonMapper.STRICT_MAPPER.readTree(
         org.metadatacenter.util.artifact.ArtifactYamlTranscoder.yamlToJsonString(yaml, CedarResourceType.TEMPLATE, null,
@@ -519,15 +526,20 @@ class ValueConstraintImportValidatorTest {
             type: duration-field
             name: Elapsed
             constraint: {id: "%s", version: 1.0.0}
+            configuration:
+              propertyIri: https://example.org/properties/elapsed
           - key: event
             type: element
             name: Event
+            configuration:
+              propertyIri: https://example.org/properties/event
             children:
               - key: start
                 type: temporal-field
                 name: Start
                 constraint: {id: "%s", version: 1.0.0}
                 configuration:
+                  propertyIri: https://example.org/properties/start
                   multiple: true
         """.formatted(durationId, temporalId);
     ObjectNode template = (ObjectNode) JsonMapper.STRICT_MAPPER.readTree(
@@ -821,12 +833,15 @@ class ValueConstraintImportValidatorTest {
           - key: cellElement
             type: element
             name: Cell
+            configuration:
+              propertyIri: https://example.org/properties/cellElement
             children:
               - key: cellType
                 type: controlled-term-field
                 name: Cell type
                 constraint: {id: "%s", version: 1.0.0}
                 configuration:
+                  propertyIri: https://example.org/properties/cellType
                   multiple: true
         """.formatted(VC_CHAIN_ID);
     ObjectNode template = (ObjectNode) JsonMapper.STRICT_MAPPER.readTree(
