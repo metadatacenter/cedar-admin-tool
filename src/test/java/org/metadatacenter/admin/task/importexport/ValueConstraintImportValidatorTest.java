@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
+import org.metadatacenter.admin.SchemaContexts;
 import org.metadatacenter.model.BiboStatus;
 import org.metadatacenter.model.CedarResourceType;
 import org.metadatacenter.model.ModelNodeNames;
@@ -630,7 +631,7 @@ class ValueConstraintImportValidatorTest {
     ObjectNode doc = JsonMapper.STRICT_MAPPER.createObjectNode();
     doc.put("@id", id);
     doc.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
-    doc.putObject("@context");
+    doc.set("@context", SchemaContexts.field());
     doc.put("schema:name", "Specimen identifier");
     doc.put("schema:schemaVersion", "1.7.0");
     doc.put("pav:version", version);
@@ -650,7 +651,7 @@ class ValueConstraintImportValidatorTest {
     ObjectNode doc = JsonMapper.STRICT_MAPPER.createObjectNode();
     doc.put("@id", id);
     doc.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
-    doc.putObject("@context");
+    doc.set("@context", SchemaContexts.field());
     doc.put("schema:name", "Percentage");
     doc.put("schema:schemaVersion", "1.7.0");
     doc.put("pav:version", version);
@@ -668,7 +669,7 @@ class ValueConstraintImportValidatorTest {
     ObjectNode doc = JsonMapper.STRICT_MAPPER.createObjectNode();
     doc.put("@id", id);
     doc.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
-    doc.putObject("@context");
+    doc.set("@context", SchemaContexts.field());
     doc.put("schema:name", "Epithelial cell types");
     doc.put("schema:schemaVersion", "1.7.0");
     doc.put("pav:version", version);
@@ -722,7 +723,7 @@ class ValueConstraintImportValidatorTest {
     field.put("$schema", "http://json-schema.org/draft-04/schema#");
     field.put("title", "Question");
     field.put("schema:description", "An independently named question");
-    field.putObject("@context");
+    field.set("@context", SchemaContexts.field());
     field.putObject("_ui").put("inputType", "textfield");
     field.putObject("properties").putObject("@value").put("type", "string");
     field.putObject("_valueConstraintRef").put("id", vcId).put("version", vcVersion);
@@ -742,7 +743,7 @@ class ValueConstraintImportValidatorTest {
     field.put("$schema", "http://json-schema.org/draft-04/schema#");
     field.put("title", "Question");
     field.put("schema:description", "An independently named question");
-    field.putObject("@context");
+    field.set("@context", SchemaContexts.field());
     field.putObject("_ui").put("inputType", "numeric");
     field.putObject("properties").putObject("@value").put("type", "string");
     field.putObject("_valueConstraintRef").put("id", vcId).put("version", vcVersion);
@@ -764,7 +765,7 @@ class ValueConstraintImportValidatorTest {
     field.put("$schema", "http://json-schema.org/draft-04/schema#");
     field.put("title", "Question");
     field.put("schema:description", "An independently named question");
-    field.putObject("@context");
+    field.set("@context", SchemaContexts.field());
     field.putObject("_ui").put("inputType", "textfield");
     field.putObject("properties").putObject("@id").put("type", "string");
     field.putObject("_valueConstraintRef").put("id", vcId).put("version", vcVersion);
