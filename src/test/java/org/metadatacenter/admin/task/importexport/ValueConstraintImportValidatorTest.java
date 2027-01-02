@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
+import org.metadatacenter.admin.SchemaContexts;
 import org.metadatacenter.model.BiboStatus;
 import org.metadatacenter.model.CedarResourceType;
 import org.metadatacenter.model.ModelNodeNames;
@@ -105,20 +106,27 @@ class ValueConstraintImportValidatorTest {
             type: text-field
             name: Specimen identifier
             constraint: {id: "%s", version: 1.2.2}
+            configuration:
+              propertyIri: https://example.org/properties/specimenId
           - key: viability
             type: numeric-field
             name: Viability
             constraint: {id: "%s", version: 1.3.3}
             configuration:
+              propertyIri: https://example.org/properties/viability
               multiple: true
           - key: cellElement
             type: element
             name: Cell
+            configuration:
+              propertyIri: https://example.org/properties/cellElement
             children:
               - key: cellType
                 type: controlled-term-field
                 name: Cell type
                 constraint: {id: "%s", version: 1.0.0}
+                configuration:
+                  propertyIri: https://example.org/properties/cellType
         """.formatted(VC_STRING_ID, VC_NUMERIC_ID, VC_CODED_ID);
     ObjectNode template = (ObjectNode) JsonMapper.STRICT_MAPPER.readTree(
         org.metadatacenter.util.artifact.ArtifactYamlTranscoder.yamlToJsonString(yaml, CedarResourceType.TEMPLATE, null,
@@ -519,15 +527,20 @@ class ValueConstraintImportValidatorTest {
             type: duration-field
             name: Elapsed
             constraint: {id: "%s", version: 1.0.0}
+            configuration:
+              propertyIri: https://example.org/properties/elapsed
           - key: event
             type: element
             name: Event
+            configuration:
+              propertyIri: https://example.org/properties/event
             children:
               - key: start
                 type: temporal-field
                 name: Start
                 constraint: {id: "%s", version: 1.0.0}
                 configuration:
+                  propertyIri: https://example.org/properties/start
                   multiple: true
         """.formatted(durationId, temporalId);
     ObjectNode template = (ObjectNode) JsonMapper.STRICT_MAPPER.readTree(
@@ -618,7 +631,7 @@ class ValueConstraintImportValidatorTest {
     ObjectNode doc = JsonMapper.STRICT_MAPPER.createObjectNode();
     doc.put("@id", id);
     doc.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
-    doc.putObject("@context");
+    doc.set("@context", SchemaContexts.field());
     doc.put("schema:name", "Specimen identifier");
     doc.put("schema:schemaVersion", "1.7.0");
     doc.put("pav:version", version);
@@ -638,7 +651,7 @@ class ValueConstraintImportValidatorTest {
     ObjectNode doc = JsonMapper.STRICT_MAPPER.createObjectNode();
     doc.put("@id", id);
     doc.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
-    doc.putObject("@context");
+    doc.set("@context", SchemaContexts.field());
     doc.put("schema:name", "Percentage");
     doc.put("schema:schemaVersion", "1.7.0");
     doc.put("pav:version", version);
@@ -656,7 +669,7 @@ class ValueConstraintImportValidatorTest {
     ObjectNode doc = JsonMapper.STRICT_MAPPER.createObjectNode();
     doc.put("@id", id);
     doc.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
-    doc.putObject("@context");
+    doc.set("@context", SchemaContexts.field());
     doc.put("schema:name", "Epithelial cell types");
     doc.put("schema:schemaVersion", "1.7.0");
     doc.put("pav:version", version);
@@ -710,7 +723,7 @@ class ValueConstraintImportValidatorTest {
     field.put("$schema", "http://json-schema.org/draft-04/schema#");
     field.put("title", "Question");
     field.put("schema:description", "An independently named question");
-    field.putObject("@context");
+    field.set("@context", SchemaContexts.field());
     field.putObject("_ui").put("inputType", "textfield");
     field.putObject("properties").putObject("@value").put("type", "string");
     field.putObject("_valueConstraintRef").put("id", vcId).put("version", vcVersion);
@@ -730,7 +743,7 @@ class ValueConstraintImportValidatorTest {
     field.put("$schema", "http://json-schema.org/draft-04/schema#");
     field.put("title", "Question");
     field.put("schema:description", "An independently named question");
-    field.putObject("@context");
+    field.set("@context", SchemaContexts.field());
     field.putObject("_ui").put("inputType", "numeric");
     field.putObject("properties").putObject("@value").put("type", "string");
     field.putObject("_valueConstraintRef").put("id", vcId).put("version", vcVersion);
@@ -752,7 +765,7 @@ class ValueConstraintImportValidatorTest {
     field.put("$schema", "http://json-schema.org/draft-04/schema#");
     field.put("title", "Question");
     field.put("schema:description", "An independently named question");
-    field.putObject("@context");
+    field.set("@context", SchemaContexts.field());
     field.putObject("_ui").put("inputType", "textfield");
     field.putObject("properties").putObject("@id").put("type", "string");
     field.putObject("_valueConstraintRef").put("id", vcId).put("version", vcVersion);
@@ -821,12 +834,15 @@ class ValueConstraintImportValidatorTest {
           - key: cellElement
             type: element
             name: Cell
+            configuration:
+              propertyIri: https://example.org/properties/cellElement
             children:
               - key: cellType
                 type: controlled-term-field
                 name: Cell type
                 constraint: {id: "%s", version: 1.0.0}
                 configuration:
+                  propertyIri: https://example.org/properties/cellType
                   multiple: true
         """.formatted(VC_CHAIN_ID);
     ObjectNode template = (ObjectNode) JsonMapper.STRICT_MAPPER.readTree(
@@ -898,7 +914,7 @@ class ValueConstraintImportValidatorTest {
     assertTrue(cycle.restoreOrder().isEmpty());
     for (Path archive : List.of(a, b)) {
       assertTrue(cycle.errors().stream().anyMatch(e -> e.startsWith(archive + ": references of value constraint")
-          && e.contains("dependency-cycle")), () -> archive + " in " + cycle.errors());
+          && e.contains("refers, directly or through others, to itself")), () -> archive + " in " + cycle.errors());
     }
 
     ObjectNode self = standaloneCodedDoc(VC_CODED_ID, "1.0.0", PUBLISHED);
@@ -906,7 +922,7 @@ class ValueConstraintImportValidatorTest {
     Path selfArchive = definitionArchive("self.zip", self);
     var selfResult = ValueConstraintImportValidator.validateResourceArchives(List.of(selfArchive));
     assertTrue(selfResult.errors().stream().anyMatch(e -> e.startsWith(selfArchive + ": ")
-        && e.contains("dependency-cycle")), () -> "" + selfResult.errors());
+        && e.contains("cannot refer to itself")), () -> "" + selfResult.errors());
   }
 
   @Test
@@ -941,7 +957,7 @@ class ValueConstraintImportValidatorTest {
     }
     var refused = ValueConstraintImportValidator.validateResourceArchives(archives);
     assertTrue(refused.errors().stream().anyMatch(e -> e.startsWith(archives.get(0) + ": ")
-        && e.contains("dependency-limit")), () -> "" + refused.errors());
+        && e.contains("references nest deeper than")), () -> "" + refused.errors());
 
     var withinLimit = ValueConstraintImportValidator.validateResourceArchives(archives.subList(1, archives.size()));
     assertTrue(withinLimit.isValid(), () -> "" + withinLimit.errors());

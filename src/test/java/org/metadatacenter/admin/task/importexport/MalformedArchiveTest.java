@@ -8,6 +8,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.metadatacenter.admin.SchemaContexts;
 import org.metadatacenter.admin.task.importexport.ValueConstraintImportValidator.ValidationResult;
 import org.metadatacenter.model.BiboStatus;
 import org.metadatacenter.model.CedarResourceType;
@@ -568,7 +569,7 @@ class MalformedArchiveTest {
 
   private static ObjectNode envelope(String id, String name, String version, String status) {
     ObjectNode doc = obj().put("@id", id).put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
-    doc.putObject("@context");
+    doc.set("@context", SchemaContexts.field());
     return doc.put("schema:name", name).put("schema:schemaVersion", "1.7.0")
         .put("pav:version", version).put("bibo:status", status);
   }

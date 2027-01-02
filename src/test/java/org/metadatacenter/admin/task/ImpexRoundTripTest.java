@@ -8,6 +8,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.metadatacenter.admin.SchemaContexts;
 import org.metadatacenter.admin.task.importexport.ImpexArtifactStores;
 import org.metadatacenter.admin.task.importexport.ImportExportConstants;
 import org.metadatacenter.admin.util.AdminOutput;
@@ -667,7 +668,7 @@ class ImpexRoundTripTest {
     ObjectNode document = JsonMapper.STRICT_MAPPER.createObjectNode();
     document.put("@id", id);
     document.put("@type", CedarResourceType.AtType.VALUE_CONSTRAINT);
-    document.putObject("@context");
+    document.set("@context", SchemaContexts.field());
     document.put("schema:name", name);
     document.put("schema:schemaVersion", "1.7.0");
     document.put("pav:version", version);
@@ -692,7 +693,7 @@ class ImpexRoundTripTest {
     field.put("$schema", "http://json-schema.org/draft-04/schema#");
     field.put("title", "Question");
     field.put("schema:description", "An independently named question");
-    field.putObject("@context");
+    field.set("@context", SchemaContexts.field());
     field.putObject("_ui").put("inputType", "textfield");
     field.putObject("properties").putObject("@value").put("type", "string");
     field.putObject("_valueConstraintRef").put("id", vcId).put("version", vcVersion);
