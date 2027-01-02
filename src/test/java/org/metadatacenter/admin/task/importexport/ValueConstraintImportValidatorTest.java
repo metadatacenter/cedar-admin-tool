@@ -914,7 +914,7 @@ class ValueConstraintImportValidatorTest {
     assertTrue(cycle.restoreOrder().isEmpty());
     for (Path archive : List.of(a, b)) {
       assertTrue(cycle.errors().stream().anyMatch(e -> e.startsWith(archive + ": references of value constraint")
-          && e.contains("dependency-cycle")), () -> archive + " in " + cycle.errors());
+          && e.contains("refers, directly or through others, to itself")), () -> archive + " in " + cycle.errors());
     }
 
     ObjectNode self = standaloneCodedDoc(VC_CODED_ID, "1.0.0", PUBLISHED);
@@ -922,7 +922,7 @@ class ValueConstraintImportValidatorTest {
     Path selfArchive = definitionArchive("self.zip", self);
     var selfResult = ValueConstraintImportValidator.validateResourceArchives(List.of(selfArchive));
     assertTrue(selfResult.errors().stream().anyMatch(e -> e.startsWith(selfArchive + ": ")
-        && e.contains("dependency-cycle")), () -> "" + selfResult.errors());
+        && e.contains("cannot refer to itself")), () -> "" + selfResult.errors());
   }
 
   @Test
@@ -957,7 +957,7 @@ class ValueConstraintImportValidatorTest {
     }
     var refused = ValueConstraintImportValidator.validateResourceArchives(archives);
     assertTrue(refused.errors().stream().anyMatch(e -> e.startsWith(archives.get(0) + ": ")
-        && e.contains("dependency-limit")), () -> "" + refused.errors());
+        && e.contains("references nest deeper than")), () -> "" + refused.errors());
 
     var withinLimit = ValueConstraintImportValidator.validateResourceArchives(archives.subList(1, archives.size()));
     assertTrue(withinLimit.isValid(), () -> "" + withinLimit.errors());
