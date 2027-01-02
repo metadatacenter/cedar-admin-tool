@@ -135,7 +135,13 @@ By then both stores have been emptied, so restore the export again after correct
   graph rebuild drops existing indexes and constraints.
 - Terminology server releases and cached expansions.
 
-#### Questions
+## Development
+
+Requires Java 21. From a configured CEDAR workspace, build with `cedarcli build java` or run
+`./mvnw verify` directly. Setup, build, and operational details are maintained in the
+[CEDAR backend runbook](https://github.com/metadatacenter/cedar-development/blob/develop/ops/BACKEND-RUNBOOK.md).
+
+## Questions
 
 If you have questions about this repository, please subscribe to the [CEDAR Developer Support
 mailing list](https://mailman.stanford.edu/mailman/listinfo/cedar-developers).
